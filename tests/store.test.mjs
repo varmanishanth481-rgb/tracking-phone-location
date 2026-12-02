@@ -205,3 +205,61 @@ test('Geofences, bidirectional commands, audit verification, multi-format export
     await fs.rm(legacyDir, { recursive: true, force: true });
   }
 });
+
+test('Owner accounts support username/email sign-up, login, and strict per-user device isolation', async () => {
+  const ctx = await createIsolatedStore();
+  try {
+    const alice = await ctx.store.registerOwnerUser({
+      username: 'Alice.Owner',
+      email: 'Alice@Example.com',
+      displayName: 'Alice Mercer',
+      password: 'Password123!'
+    });
+    assert.equal(alice.username, 'alice.owner');
+    assert.equal(alice.email, 'alice@example.com');
+    assert.equal(alice.displayName, 'Alice Mercer');
+
+    const bob = await ctx.store.registerOwnerUser({
+      username: 'bob@example.com',
+      password: 'BobPassword99'
+    });
+    assert.equal(bob.username, 'bob@example.com');
+    assert.equal(bob.email, 'bob@example.com');
+
+    // Duplicate email / username rejected
+    await assert.rejects(
+      () => ctx.store.registerOwnerUser({ username: 'alice@example.com', password: 'Password123!' }),
+      (err) => err instanceof StoreError && err.code === 'USER_EXISTS' && err.statusCode === 409
+    );
+
+    // Weak password & invalid identifier rejected
+    await assert.rejects(
+      () => ctx.store.registerOwnerUser({ username: 'okuser', password: 'short' }),
+      (err) => err instanceof StoreError && err.code === 'WEAK_PASSWORD'
+    );
+    await assert.rejects(
+      () => ctx.store.registerOwnerUser({ username: 'a', password: 'ValidPassword123' }),
+      (err) => err instanceof StoreError && err.code === 'INVALID_USERNAME'
+    );
+
+    // Authenticate by either username or email
+    const byHandle = await ctx.store.authenticateOwnerUser({ identifier: 'alice.owner', password: 'Password123!' });
+    assert.equal(byHandle.id, alice.id);
+    const byEmail = await ctx.store.authenticateOwnerUser({ identifier: 'alice@example.com', password: 'Password123!' });
+    assert.equal(byEmail.id, alice.id);
+    assert.equal(await ctx.store.authenticateOwnerUser({ identifier: 'alice@example.com', password: 'wrong' }), null);
+
+    // Per-user device isolation
+    const aliceDev = await ctx.store.createDevice({ name: 'Alice Pixel', uid: alice.id });
+    const bobDemo = ctx.store.createDemoDevice({ uid: bob.id });
+
+    assert.deepEqual(ctx.store.listDevices({ ownerUid: alice.id }).map((d) => d.id), [aliceDev.id]);
+    assert.deepEqual(ctx.store.listDevices({ ownerUid: bob.id }).map((d) => d.id), [bobDemo.id]);
+    assert.throws(
+      () => ctx.store.getDeviceRowOrThrow(aliceDev.id, bob.id),
+      (err) => err instanceof StoreError && err.code === 'FORBIDDEN' && err.statusCode === 403
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});

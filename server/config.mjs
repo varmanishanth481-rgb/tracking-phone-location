@@ -25,7 +25,7 @@ export function loadConfig(env = process.env) {
     watchdogIntervalMs: Math.max(5_000, Number(env.WATCHDOG_INTERVAL_MS || 30_000)),
     allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === 'true',
     offlineOnlyGeocode: env.OFFLINE_GEOCODE === 'true',
-    requireAuth: env.REQUIRE_AUTH === 'true',
+    requireAuth: env.REQUIRE_AUTH !== 'false',
     sessionSecret: env.SESSION_SECRET || ''
   };
 }

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>EchoTrace — Consent-First Lost Phone Recovery Command Center</title>
   <link rel="stylesheet" href="/css/styles.css" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
@@ -17,15 +18,94 @@
       </div>
     </div>
     <div class="topbar-right">
-      <span id="sseStatusPill" class="live-pill">
+      <span id="sseStatusPill" class="live-pill hidden">
         <span class="live-dot"></span>
         <span id="sseStatusText">Connecting stream...</span>
       </span>
-      <button id="openNewDeviceBtn" class="btn btn-primary btn-sm" type="button">+ Register Device</button>
+      <div id="accountControlBar" class="account-bar hidden">
+        <span id="accountIdentityBadge" class="badge badge-demo">Owner</span>
+        <button id="openAuthGateBtn" class="btn btn-sm hidden" type="button">Sign In / Sign Up</button>
+        <button id="signOutBtn" class="btn btn-sm hidden" type="button">Sign Out</button>
+      </div>
+      <button id="openNewDeviceBtn" class="btn btn-primary btn-sm hidden" type="button">+ Register Device</button>
     </div>
   </header>
 
-  <div class="app-shell">
+  <section id="authGateSection" class="auth-gate hidden" aria-label="Account authentication">
+    <div class="panel auth-card stack-md">
+      <div class="stack-sm">
+        <div class="row-wrap" style="justify-content: space-between;">
+          <span class="badge badge-emerald">AES-256-GCM PRIVATE VAULT</span>
+          <button id="authCancelLocalBtn" class="btn btn-sm hidden" type="button">Back to Local Mode</button>
+        </div>
+        <h1 class="panel-title" style="font-size: 1.32rem;">EchoTrace Owner Access</h1>
+        <p class="panel-sub">Sign in or create an account to access your private protected devices, live recovery map, and Good Samaritan inbox.</p>
+      </div>
+
+      <div id="authFirstRunNotice" class="alert-banner alert-info hidden" style="font-size: 0.82rem;">
+        No accounts registered yet. Create your first owner account below to initialize your private recovery vault.
+      </div>
+
+      <div class="auth-switch" role="tablist" aria-label="Authentication mode">
+        <button id="authTabLoginBtn" class="tab-btn active" type="button" role="tab" aria-selected="true">Sign In</button>
+        <button id="authTabRegisterBtn" class="tab-btn" type="button" role="tab" aria-selected="false">Sign Up</button>
+      </div>
+
+      <div id="authErrorBox" class="alert-banner alert-sos hidden" role="alert"></div>
+
+      <form id="authLoginForm" class="stack-sm">
+        <div>
+          <label class="field-label" for="authLoginIdentifier">Username or Email</label>
+          <input id="authLoginIdentifier" class="input" type="text" autocomplete="username" placeholder="e.g. alex or alex@example.com" required maxlength="120" />
+        </div>
+        <div>
+          <label class="field-label" for="authLoginPassword">Password</label>
+          <div class="password-field">
+            <input id="authLoginPassword" class="input" type="password" autocomplete="current-password" placeholder="Enter your password" required maxlength="256" />
+            <button class="btn btn-sm password-toggle-btn" data-toggle-target="authLoginPassword" type="button">Show</button>
+          </div>
+        </div>
+        <button id="authLoginSubmitBtn" class="btn btn-primary" type="submit">Sign In to Vault</button>
+        <div class="auth-footer-hint">
+          New to EchoTrace?
+          <button id="switchToRegisterBtn" class="auth-inline-link" type="button">Create an account</button>
+        </div>
+      </form>
+
+      <form id="authRegisterForm" class="stack-sm hidden">
+        <div>
+          <label class="field-label" for="authRegIdentifier">Username or Email</label>
+          <input id="authRegIdentifier" class="input" type="text" autocomplete="username" placeholder="e.g. alex or alex@example.com" required maxlength="120" />
+          <div class="panel-sub" style="font-size: 0.74rem; margin-top: 4px;">Use 3&ndash;40 characters (a-z, 0-9, . _ -) or a valid email address.</div>
+        </div>
+        <div>
+          <label class="field-label" for="authRegDisplayName">Display Name (optional)</label>
+          <input id="authRegDisplayName" class="input" type="text" autocomplete="name" placeholder="e.g. Alex Mercer" maxlength="60" />
+        </div>
+        <div>
+          <label class="field-label" for="authRegPassword">Password</label>
+          <div class="password-field">
+            <input id="authRegPassword" class="input" type="password" autocomplete="new-password" placeholder="At least 8 characters" required minlength="8" maxlength="256" />
+            <button class="btn btn-sm password-toggle-btn" data-toggle-target="authRegPassword" type="button">Show</button>
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="authRegConfirm">Confirm Password</label>
+          <div class="password-field">
+            <input id="authRegConfirm" class="input" type="password" autocomplete="new-password" placeholder="Re-enter password" required minlength="8" maxlength="256" />
+            <button class="btn btn-sm password-toggle-btn" data-toggle-target="authRegConfirm" type="button">Show</button>
+          </div>
+        </div>
+        <button id="authRegisterSubmitBtn" class="btn btn-emerald" type="submit">Create Private Vault Account</button>
+        <div class="auth-footer-hint">
+          Already have an account?
+          <button id="switchToLoginBtn" class="auth-inline-link" type="button">Sign in instead</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <div id="appShell" class="app-shell hidden">
     <aside class="sidebar">
       <div>
         <div class="section-heading">
@@ -136,8 +216,10 @@
           <div class="map-shell">
             <div id="leafletMap"></div>
             <canvas id="radarCanvas" class="hidden"></canvas>
-            <div class="map-overlay-bar">
-              <button id="toggleMapModeBtn" class="btn btn-sm" type="button">Switch to Tactical Radar</button>
+            <div class="map-overlay-bar" role="group" aria-label="Map view mode">
+              <button class="btn btn-sm map-mode-btn active" data-map-mode="street" type="button" aria-pressed="true">Street</button>
+              <button class="btn btn-sm map-mode-btn" data-map-mode="satellite" type="button" aria-pressed="false">Satellite</button>
+              <button class="btn btn-sm map-mode-btn" data-map-mode="radar" type="button" aria-pressed="false">Tactical Radar</button>
             </div>
           </div>
 
@@ -342,12 +424,12 @@
               <p class="panel-sub">Complete source files included in <code>android/</code> and <code>firebase/firestore.rules</code>: foreground notification, balanced 5-min GPS, <code>BatteryGuardReceiver</code> SOS, and consent enforcement.</p>
             </div>
           </div>
-          <pre class="code-block">// Included in android/src/main/java/com/echotrace/tracker/LocationTrackerService.kt
+          <pre class="code-block">// Included in android/app/src/main/java/com/echotrace/tracker/LocationTrackerService.kt
 // 1. Verifies ConsentManager.hasExplicitConsent() before starting updates.
 // 2. Runs startForeground(...) with visible non-dismissible recovery notification + Stop button.
-// 3. Uses Priority.PRIORITY_BALANCED_POWER_ACCURACY every 5 minutes (5 * 60_000L).
+// 3. Uses Priority.PRIORITY_BALANCED_POWER_ACCURACY every 5 minutes (5 * 60_000L), or 30s SOS mode.
 // 4. Reverse-geocodes coordinates via Android Geocoder + tags BatteryManager %.
-// 5. Writes users/{uid}/last_location/current via SetOptions.merge() AND optional webhook POST.</pre>
+// 5. Streams live updates & WebSocket commands to EchoTrace Server + optional Firestore sync.</pre>
         </div>
       </section>
 

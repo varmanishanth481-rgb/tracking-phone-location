@@ -31,10 +31,11 @@ function encodeMaskedClientTextFrame(text) {
   return Buffer.concat([header, maskKey, masked]);
 }
 
-function connectRawWebSocket({ port, pathWithQuery }) {
+function connectRawWebSocket({ port, pathWithQuery, headers = {} }) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
       const key = crypto.randomBytes(16).toString('base64');
+      const extraHeaders = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
       socket.write(
         [
           `GET ${pathWithQuery} HTTP/1.1`,
@@ -43,6 +44,7 @@ function connectRawWebSocket({ port, pathWithQuery }) {
           'Connection: Upgrade',
           `Sec-WebSocket-Key: ${key}`,
           'Sec-WebSocket-Version: 13',
+          ...extraHeaders,
           '\r\n'
         ].join('\r\n')
       );
@@ -139,6 +141,70 @@ test('RFC-6455 WebSocket Hub delivers commands immediately and processes beacon 
     assert.equal(updated.commands[0].status, 'acked');
   } finally {
     wsClient?.socket.destroy();
+    await closeAll();
+    store.db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Owner WebSocket streams are isolated per authenticated user account', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'echotrace-ws-auth-'));
+  const store = await RecoveryVaultStore.create({
+    dbFile: path.join(tmpDir, 'echotrace.db'),
+    autoSeed: false
+  });
+  const { server, closeAll } = createAppServer({
+    store,
+    webDir: path.resolve(process.cwd(), 'web'),
+    dataDir: tmpDir,
+    enableWatchdog: false,
+    geocodeOptions: { offlineOnly: true }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  let wsA = null;
+  let wsB = null;
+  try {
+    // Unauthenticated /ws/owner rejected
+    await assert.rejects(() => connectRawWebSocket({ port, pathWithQuery: '/ws/owner' }));
+
+    const regA = await (await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ws_alice', password: 'AlicePassword123' })
+    })).json();
+    const regB = await (await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ws_bob', password: 'BobPassword123' })
+    })).json();
+
+    wsA = await connectRawWebSocket({
+      port,
+      pathWithQuery: '/ws/owner',
+      headers: { Authorization: `Bearer ${regA.sessionToken}` }
+    });
+    wsB = await connectRawWebSocket({
+      port,
+      pathWithQuery: '/ws/owner',
+      headers: { Authorization: `Bearer ${regB.sessionToken}` }
+    });
+
+    const createA = await fetch(`http://127.0.0.1:${port}/api/owner/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${regA.sessionToken}` },
+      body: JSON.stringify({ name: 'Alice WS Phone', platform: 'android' })
+    });
+    assert.equal(createA.status, 201);
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(wsA.messages.some((m) => m.type === 'device_created' && m.device?.name === 'Alice WS Phone'));
+    assert.equal(wsB.messages.some((m) => m.type === 'device_created'), false);
+  } finally {
+    wsA?.socket.destroy();
+    wsB?.socket.destroy();
     await closeAll();
     store.db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

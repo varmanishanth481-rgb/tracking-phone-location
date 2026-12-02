@@ -245,7 +245,7 @@ export class RecoveryVaultStore {
     }
   }
 
-  seedDemoDevice(nowMs = Date.now()) {
+  insertDemoDeviceTx({ deviceId, geofenceId, uid = 'owner-local', nowMs = Date.now() }) {
     const beaconToken = generateToken('etb_');
     const finderCode = generateToken('find_').slice(0, 18);
     const createdIso = new Date(nowMs - 40 * 60_000).toISOString();
@@ -263,10 +263,10 @@ export class RecoveryVaultStore {
           ) VALUES (?, ?, ?, ?, 1, 'trail_24h', 1, 0, ?, ?, ?, ?, 1, ?, NULL, ?, 300, 0, ?, ?)`
         )
         .run(
-          'dev_demo_pixel9',
+          deviceId,
           'Demo Pixel 9 (Simulated)',
           'android',
-          'owner-local',
+          uid,
           'Lost personal device. If found, please send a safe drop-off pin here or hand it to building security.',
           hashToken(beaconToken),
           this.cryptoVault.encryptString(beaconToken),
@@ -286,7 +286,7 @@ export class RecoveryVaultStore {
             ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
           )
           .run(
-            'dev_demo_pixel9',
+            deviceId,
             pt.tsMs,
             pt.ts,
             pt.eventType,
@@ -305,10 +305,10 @@ export class RecoveryVaultStore {
             id, device_id, name, center_lat, center_lng, radius_meters, mode, active, last_state, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, 'safe_zone', 1, 'inside', ?)`
         )
-        .run('gf_demo_campus', 'dev_demo_pixel9', 'Mindspace Safe Campus', 17.44418, 78.37692, 350, createdIso);
+        .run(geofenceId, deviceId, 'Mindspace Safe Campus', 17.44418, 78.37692, 350, createdIso);
 
       this.appendAuditTx(
-        'dev_demo_pixel9',
+        deviceId,
         'CONSENT_ACCEPTED',
         'Simulated owner explicitly opted into foreground location recovery (24h short trail).',
         createdIso
@@ -316,19 +316,81 @@ export class RecoveryVaultStore {
     });
   }
 
+  seedDemoDevice(nowMs = Date.now()) {
+    this.insertDemoDeviceTx({
+      deviceId: 'dev_demo_pixel9',
+      geofenceId: 'gf_demo_campus',
+      uid: 'owner-local',
+      nowMs
+    });
+  }
+
+  createDemoDevice({ uid = 'owner-local', nowMs = Date.now() } = {}) {
+    const deviceId = generateId('dev_');
+    const geofenceId = generateId('gf_');
+    this.insertDemoDeviceTx({
+      deviceId,
+      geofenceId,
+      uid: sanitizeText(uid, 64) || 'owner-local',
+      nowMs
+    });
+    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), nowMs);
+  }
+
   /* ---------- Owner User Accounts ---------- */
-  async registerOwnerUser({ username, password }) {
-    const cleanUser = sanitizeText(username, 40).toLowerCase();
-    if (!cleanUser || cleanUser.length < 3 || !/^[a-z0-9._-]+$/.test(cleanUser)) {
-      throw new StoreError('Username must be 3-40 alphanumeric characters (._-).', 400, 'INVALID_USERNAME');
+  formatUserRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      username: row.username,
+      email: row.email || null,
+      displayName: row.display_name || null,
+      role: row.role,
+      createdAt: row.created_at
+    };
+  }
+
+  async registerOwnerUser({ username, email, displayName, identifier, password } = {}) {
+    const rawPrimary = sanitizeText(username || identifier || email, 120).toLowerCase();
+    const rawEmail = sanitizeText(email, 120).toLowerCase();
+    const isValidEmail = (val) => /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/.test(val);
+    const isValidHandle = (val) => val.length >= 3 && val.length <= 40 && /^[a-z0-9._-]+$/.test(val);
+
+    let cleanUser = rawPrimary;
+    let cleanEmail = rawEmail || null;
+
+    if (!cleanUser) {
+      throw new StoreError('Username or email is required.', 400, 'INVALID_USERNAME');
     }
-    if (typeof password !== 'string' || password.length < 8) {
-      throw new StoreError('Password must be at least 8 characters.', 400, 'WEAK_PASSWORD');
+    if (cleanUser.includes('@')) {
+      if (!isValidEmail(cleanUser)) {
+        throw new StoreError('Enter a valid email address or username (3-40 chars: a-z, 0-9, . _ -).', 400, 'INVALID_USERNAME');
+      }
+      if (!cleanEmail) {
+        cleanEmail = cleanUser;
+      }
+    } else if (!isValidHandle(cleanUser)) {
+      throw new StoreError('Username must be 3-40 characters (a-z, 0-9, . _ -) or a valid email.', 400, 'INVALID_USERNAME');
     }
 
-    const existing = this.db.db.prepare('SELECT id FROM users WHERE username = ?').get(cleanUser);
-    if (existing) {
-      throw new StoreError('Username already registered.', 409, 'USER_EXISTS');
+    if (cleanEmail && !isValidEmail(cleanEmail)) {
+      throw new StoreError('Enter a valid email address.', 400, 'INVALID_EMAIL');
+    }
+
+    if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
+      throw new StoreError('Password must be 8-256 characters.', 400, 'WEAK_PASSWORD');
+    }
+
+    const cleanDisplayName = sanitizeText(displayName, 60) || null;
+    const dupUsername = this.db.db
+      .prepare('SELECT id FROM users WHERE username = ? OR email = ?')
+      .get(cleanUser, cleanUser);
+    const dupEmail = cleanEmail
+      ? this.db.db.prepare('SELECT id FROM users WHERE username = ? OR email = ?').get(cleanEmail, cleanEmail)
+      : null;
+
+    if (dupUsername || dupEmail) {
+      throw new StoreError('An account with that username or email already exists.', 409, 'USER_EXISTS');
     }
 
     const userId = generateId('usr_');
@@ -336,19 +398,37 @@ export class RecoveryVaultStore {
     const createdAt = new Date().toISOString();
 
     this.db.db
-      .prepare('INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(userId, cleanUser, passwordHash, 'owner', createdAt);
+      .prepare('INSERT INTO users (id, username, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(userId, cleanUser, cleanEmail, cleanDisplayName, passwordHash, 'owner', createdAt);
 
-    return { id: userId, username: cleanUser, role: 'owner', createdAt };
+    return {
+      id: userId,
+      username: cleanUser,
+      email: cleanEmail,
+      displayName: cleanDisplayName,
+      role: 'owner',
+      createdAt
+    };
   }
 
-  async authenticateOwnerUser({ username, password }) {
-    const cleanUser = sanitizeText(username, 40).toLowerCase();
-    const row = this.db.db.prepare('SELECT * FROM users WHERE username = ?').get(cleanUser);
+  async authenticateOwnerUser({ username, email, identifier, password } = {}) {
+    const cleanLogin = sanitizeText(identifier || username || email, 120).toLowerCase();
+    if (!cleanLogin || typeof password !== 'string' || password.length === 0 || password.length > 256) {
+      return null;
+    }
+    const row = this.db.db
+      .prepare('SELECT * FROM users WHERE username = ? OR email = ? LIMIT 1')
+      .get(cleanLogin, cleanLogin);
     if (!row) return null;
-    const valid = await verifySecret(String(password || ''), row.password_hash);
+    const valid = await verifySecret(password, row.password_hash);
     if (!valid) return null;
-    return { id: row.id, username: row.username, role: row.role, createdAt: row.created_at };
+    return this.formatUserRow(row);
+  }
+
+  getUserById(userId) {
+    if (!userId || typeof userId !== 'string') return null;
+    const row = this.db.db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    return this.formatUserRow(row);
   }
 
   hasRegisteredUsers() {
@@ -427,10 +507,13 @@ export class RecoveryVaultStore {
     return Number(expired.changes || 0);
   }
 
-  getDeviceRowOrThrow(deviceId) {
+  getDeviceRowOrThrow(deviceId, ownerUid = null) {
     const row = this.db.db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId);
     if (!row) {
       throw new StoreError('Device not found.', 404, 'DEVICE_NOT_FOUND');
+    }
+    if (ownerUid && row.uid !== ownerUid) {
+      throw new StoreError('Access denied: device belongs to another account.', 403, 'FORBIDDEN');
     }
     return row;
   }
@@ -631,8 +714,13 @@ export class RecoveryVaultStore {
     };
   }
 
-  listDevices(nowMs = Date.now()) {
-    const rows = this.db.db.prepare('SELECT * FROM devices ORDER BY created_at ASC').all();
+  listDevices(optionsOrNowMs = {}) {
+    const isNum = typeof optionsOrNowMs === 'number';
+    const ownerUid = isNum ? null : (optionsOrNowMs?.ownerUid || null);
+    const nowMs = isNum ? optionsOrNowMs : (optionsOrNowMs?.nowMs ?? Date.now());
+    const rows = ownerUid
+      ? this.db.db.prepare('SELECT * FROM devices WHERE uid = ? ORDER BY created_at ASC').all(ownerUid)
+      : this.db.db.prepare('SELECT * FROM devices ORDER BY created_at ASC').all();
     return rows.map((row) => {
       this.db.runInTransaction(() => {
         this.pruneRetentionTx(row.id, row.retention_mode, nowMs);
@@ -1542,10 +1630,16 @@ export class RecoveryVaultStore {
       .map((w) => ({ ...w }));
   }
 
-  retryWebhookDelivery(deliveryId, nowMs = Date.now()) {
+  retryWebhookDelivery(deliveryId, optionsOrNowMs = {}) {
+    const isNum = typeof optionsOrNowMs === 'number';
+    const ownerUid = isNum ? null : (optionsOrNowMs?.ownerUid || null);
+    const nowMs = isNum ? optionsOrNowMs : (optionsOrNowMs?.nowMs ?? Date.now());
     const row = this.db.db.prepare('SELECT * FROM webhook_deliveries WHERE id = ?').get(deliveryId);
     if (!row) {
       throw new StoreError('Webhook delivery record not found.', 404, 'DELIVERY_NOT_FOUND');
+    }
+    if (ownerUid) {
+      this.getDeviceRowOrThrow(row.device_id, ownerUid);
     }
     this.db.db
       .prepare("UPDATE webhook_deliveries SET status = 'pending', attempts = 0, next_retry_ms = ?, updated_at = ? WHERE id = ?")
@@ -1948,9 +2042,9 @@ export class RecoveryVaultStore {
     return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId));
   }
 
-  async deleteDevice(deviceId) {
-    this.getDeviceRowOrThrow(deviceId);
+  async deleteDevice(deviceId, ownerUid = null) {
+    const row = this.getDeviceRowOrThrow(deviceId, ownerUid);
     this.db.db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
-    return { deleted: true, deviceId };
+    return { deleted: true, deviceId, uid: row.uid };
   }
 }

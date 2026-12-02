@@ -14,7 +14,7 @@ A complete, privacy-enforced personal lost-device recovery platform featuring an
    - Dwell-time hotspot clustering (`detectDwellHotspots`) identifying extended stop anchors.
    - Multi-tier dead-reckoning probability cones (`50%` 5-min, `80%` 10-min, `95%` 15-min).
 3. **Multi-User Auth & Emergency Responder Shares ([auth.mjs](server/auth.mjs), [watch.html](web/watch.html), [watch.js](web/js/watch.js))**
-   - Optional `scrypt` password accounts + HMAC-SHA256 signed `HttpOnly` sessions (`/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, configurable `REQUIRE_AUTH=true`).
+   - Enforced `scrypt` username/email accounts + HMAC-SHA256 signed `HttpOnly` sessions (`/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, default `REQUIRE_AUTH=true`, opt-out `REQUIRE_AUTH=false`) with Sign Up / Sign In gates on both Web Dashboard and Android App and strict per-user device isolation.
    - Expiring, revocable, optionally PIN-protected Emergency Responder live watch links (`/watch/:shareToken`) strictly scoped to a single device.
 4. **Encrypted SQLite WAL Vault & Key Lifecycle ([db.mjs](server/db.mjs), [crypto-vault.mjs](server/crypto-vault.mjs), [store.mjs](server/store.mjs))**
    - Built on Node.js `node:sqlite` (`WAL` mode, foreign keys, schema migrations v1→v2, online `backup()` snapshots).

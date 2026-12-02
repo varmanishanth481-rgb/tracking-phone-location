@@ -159,7 +159,7 @@ export class WebSocketHub {
     this.heartbeatTimer.unref();
   }
 
-  acceptUpgrade(req, socket, head, { role, deviceId = null } = {}) {
+  acceptUpgrade(req, socket, head, { role, deviceId = null, ownerUid = null } = {}) {
     const wsKey = req.headers['sec-websocket-key'];
     if (!wsKey) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -178,7 +178,7 @@ export class WebSocketHub {
       ].join('\r\n')
     );
 
-    const client = new WsClient(socket, role, { deviceId });
+    const client = new WsClient(socket, role, { deviceId, ownerUid });
     this.allClients.add(client);
 
     if (role === 'owner') {
@@ -306,9 +306,12 @@ export class WebSocketHub {
     return count;
   }
 
-  broadcastOwner(eventObj) {
+  broadcastOwner(eventObj, targetUid = null) {
     for (const client of this.ownerClients) {
-      client.sendJson(eventObj);
+      const clientUid = client.meta?.ownerUid || null;
+      if (!clientUid || !targetUid || clientUid === targetUid) {
+        client.sendJson(eventObj);
+      }
     }
   }
 

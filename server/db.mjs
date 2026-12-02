@@ -173,6 +173,7 @@ export class VaultDatabase {
     this.db.exec(SCHEMA_SQL);
     this.recordMigration(1);
     this.applyMigrationV2();
+    this.applyMigrationV3();
     this.closed = false;
   }
 
@@ -183,6 +184,19 @@ export class VaultDatabase {
       this.db.exec('ALTER TABLE devices ADD COLUMN escalation_tier INTEGER NOT NULL DEFAULT 0;');
     }
     this.recordMigration(2);
+  }
+
+  applyMigrationV3() {
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all();
+    if (!userCols.some((c) => c.name === 'email')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN email TEXT;');
+    }
+    if (!userCols.some((c) => c.name === 'display_name')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN display_name TEXT;');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL;');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_devices_uid ON devices(uid, created_at);');
+    this.recordMigration(3);
   }
 
   recordMigration(version) {
@@ -248,20 +262,32 @@ export class VaultDatabase {
     return { path: destPath, sizeBytes: stat.size };
   }
 
-  getStats() {
+  getStats({ ownerUid = null } = {}) {
+    const countScoped = (table, extraWhere = '') => {
+      if (!ownerUid) {
+        return this.db.prepare(`SELECT COUNT(*) AS c FROM ${table} t ${extraWhere}`).get().c;
+      }
+      const whereClause = extraWhere ? `${extraWhere} AND d.uid = ?` : 'WHERE d.uid = ?';
+      return this.db
+        .prepare(`SELECT COUNT(*) AS c FROM ${table} t JOIN devices d ON d.id = t.device_id ${whereClause}`)
+        .get(ownerUid).c;
+    };
+
     const counts = {
-      devices: this.db.prepare('SELECT COUNT(*) AS c FROM devices').get().c,
-      locationPoints: this.db.prepare('SELECT COUNT(*) AS c FROM location_points').get().c,
-      geofences: this.db.prepare('SELECT COUNT(*) AS c FROM geofences').get().c,
-      pendingCommands: this.db.prepare("SELECT COUNT(*) AS c FROM device_commands WHERE status = 'queued'").get().c,
-      finderReports: this.db.prepare('SELECT COUNT(*) AS c FROM finder_reports').get().c,
-      auditLogs: this.db.prepare('SELECT COUNT(*) AS c FROM audit_logs').get().c,
-      anomalies: this.db.prepare('SELECT COUNT(*) AS c FROM anomaly_events').get().c,
+      devices: ownerUid
+        ? this.db.prepare('SELECT COUNT(*) AS c FROM devices WHERE uid = ?').get(ownerUid).c
+        : this.db.prepare('SELECT COUNT(*) AS c FROM devices').get().c,
+      locationPoints: countScoped('location_points'),
+      geofences: countScoped('geofences'),
+      pendingCommands: countScoped('device_commands', "WHERE t.status = 'queued'"),
+      finderReports: countScoped('finder_reports'),
+      auditLogs: countScoped('audit_logs'),
+      anomalies: countScoped('anomaly_events'),
       geocodeCacheEntries: this.db.prepare('SELECT COUNT(*) AS c FROM geocode_cache').get().c,
-      emergencyShares: this.db.prepare('SELECT COUNT(*) AS c FROM emergency_shares WHERE revoked = 0').get().c,
-      webhookOutboxPending: this.db.prepare("SELECT COUNT(*) AS c FROM webhook_deliveries WHERE status = 'pending'").get().c,
-      webhookDeadLetters: this.db.prepare("SELECT COUNT(*) AS c FROM webhook_deliveries WHERE status = 'dead_letter'").get().c,
-      users: this.db.prepare('SELECT COUNT(*) AS c FROM users').get().c
+      emergencyShares: countScoped('emergency_shares', 'WHERE t.revoked = 0'),
+      webhookOutboxPending: countScoped('webhook_deliveries', "WHERE t.status = 'pending'"),
+      webhookDeadLetters: countScoped('webhook_deliveries', "WHERE t.status = 'dead_letter'"),
+      users: ownerUid ? 1 : this.db.prepare('SELECT COUNT(*) AS c FROM users').get().c
     };
 
     let dbSizeBytes = 0;

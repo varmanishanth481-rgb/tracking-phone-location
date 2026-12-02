@@ -6,11 +6,75 @@ const el = (id) => document.getElementById(id);
 let devices = [];
 let selectedDeviceId = null;
 let firestoreOverridePoint = null;
-let mapMode = typeof window.L === 'object' ? 'leaflet' : 'radar';
+let authState = { authenticated: false, mode: null, requireAuth: true, hasRegisteredUsers: false, user: null };
+let eventSource = null;
+let mapMode = typeof window.L === 'object' ? 'street' : 'radar';
 let leafletMap = null;
 let leafletLayerGroup = null;
+let activeTileLayer = null;
+let activeOverlayLayer = null;
+let mountedMapMode = null;
 let tileErrorCount = 0;
+let osmTileVerified = false;
 let qrBaseOrigin = window.location.origin;
+
+const MAP_BASEMAPS = {
+  street: [
+    {
+      id: 'osm',
+      label: 'OpenStreetMap',
+      checkOsmBlock: true,
+      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: {
+        maxZoom: 19,
+        zIndex: 1,
+        crossOrigin: 'anonymous',
+        referrerPolicy: 'strict-origin-when-cross-origin',
+        attribution: '&copy; OpenStreetMap contributors'
+      }
+    },
+    {
+      id: 'carto',
+      label: 'CARTO Voyager',
+      url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+      options: {
+        subdomains: 'abcd',
+        maxZoom: 19,
+        zIndex: 1,
+        referrerPolicy: 'strict-origin-when-cross-origin',
+        attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
+      }
+    }
+  ],
+  satellite: [
+    {
+      id: 'esri-satellite',
+      label: 'Esri Satellite',
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      options: {
+        maxZoom: 19,
+        maxNativeZoom: 18,
+        zIndex: 1,
+        referrerPolicy: 'strict-origin-when-cross-origin',
+        attribution: 'Tiles &copy; Esri &mdash; Maxar, Earthstar Geographics'
+      },
+      overlay: {
+        url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}.png',
+        options: {
+          subdomains: 'abcd',
+          maxZoom: 19,
+          zIndex: 2,
+          referrerPolicy: 'strict-origin-when-cross-origin',
+          attribution: '&copy; CARTO'
+        }
+      }
+    }
+  ]
+};
+
+function isLeafletMode() {
+  return (mapMode === 'street' || mapMode === 'satellite') && typeof window.L === 'object';
+}
 
 const ANDROID_CHECKLIST_STEPS = [
   {
@@ -89,7 +153,13 @@ async function apiFetch(url, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = data.code || null;
+    if ((res.status === 401 || res.status === 403) && data.code === 'OWNER_AUTH_REQUIRED') {
+      handleSessionExpired();
+    }
+    throw err;
   }
   return data;
 }
@@ -113,10 +183,34 @@ function renderDeviceRail() {
   el('deviceCountBadge').textContent = String(devices.length);
 
   if (devices.length === 0) {
+    const emptyBox = document.createElement('div');
+    emptyBox.className = 'stack-sm';
+
     const empty = document.createElement('div');
     empty.className = 'panel-sub';
-    empty.textContent = 'No devices registered yet. Click "+ Register Device" above to protect your phone.';
-    list.appendChild(empty);
+    empty.textContent = 'No devices in your personal vault yet. Register your phone or spawn a demo simulator device.';
+
+    const demoBtn = document.createElement('button');
+    demoBtn.type = 'button';
+    demoBtn.className = 'btn btn-sm btn-emerald';
+    demoBtn.textContent = 'Load Demo Simulator Device';
+    demoBtn.addEventListener('click', async () => {
+      demoBtn.disabled = true;
+      try {
+        const res = await apiFetch('/api/owner/devices/demo', { method: 'POST' });
+        upsertDevice(res.device);
+        selectedDeviceId = res.device.id;
+        renderAll();
+        showToast('Loaded Demo Pixel 9 simulator into your private vault.');
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        demoBtn.disabled = false;
+      }
+    });
+
+    emptyBox.append(empty, demoBtn);
+    list.appendChild(emptyBox);
     return;
   }
 
@@ -197,25 +291,103 @@ function renderAlertBanner(device) {
 }
 
 /* ---------- Map Rendering (Leaflet + Canvas Radar Fallback) ---------- */
+function isOsmBlockedTile(img) {
+  if (!img || img.naturalWidth !== 256 || img.naturalHeight !== 256) return false;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 256;
+    probe.height = 48;
+    const ctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.drawImage(img, 0, 0, 256, 48, 0, 0, 256, 48);
+    const px = (x, y) => ctx.getImageData(x, y, 1, 1).data;
+    const isWhite = (p) => p[0] >= 250 && p[1] >= 250 && p[2] >= 250;
+    const isYellow = (p) => p[0] >= 245 && p[1] >= 245 && p[2] <= 15;
+    const isDark = (p) => p[0] <= 15 && p[1] <= 15 && p[2] <= 15;
+    // Detect OSM's 256x256 "403 Access blocked" tile (white margins + yellow/black left hazard stripe).
+    return (
+      isWhite(px(4, 10)) &&
+      isWhite(px(250, 10)) &&
+      isYellow(px(12, 10)) &&
+      isDark(px(12, 24)) &&
+      isYellow(px(12, 40))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function clearActiveTileLayers() {
+  if (!leafletMap) return;
+  if (activeTileLayer) {
+    leafletMap.removeLayer(activeTileLayer);
+    activeTileLayer = null;
+  }
+  if (activeOverlayLayer) {
+    leafletMap.removeLayer(activeOverlayLayer);
+    activeOverlayLayer = null;
+  }
+}
+
+function mountBasemap(mode, providerIdx = 0) {
+  const providers = MAP_BASEMAPS[mode];
+  if (!leafletMap || !providers || providerIdx < 0 || providerIdx >= providers.length) return;
+  clearActiveTileLayers();
+  mountedMapMode = mode;
+  tileErrorCount = 0;
+
+  const provider = providers[providerIdx];
+  const layer = window.L.tileLayer(provider.url, provider.options);
+
+  if (provider.checkOsmBlock) {
+    layer.on('tileload', (evt) => {
+      if (osmTileVerified || activeTileLayer !== layer) return;
+      if (isOsmBlockedTile(evt.tile)) {
+        mountBasemap(mode, providerIdx + 1);
+        showToast('OSM tile access blocked — switched to CARTO street map.');
+      } else {
+        osmTileVerified = true;
+      }
+    });
+  }
+
+  layer.on('tileerror', () => {
+    if (activeTileLayer !== layer) return;
+    tileErrorCount += 1;
+    if (tileErrorCount < 4) return;
+    if (providerIdx + 1 < providers.length) {
+      mountBasemap(mode, providerIdx + 1);
+      showToast(`${provider.label} tiles unavailable — switched to ${providers[providerIdx + 1].label}.`);
+    } else if (mode === 'satellite') {
+      mapMode = 'street';
+      mountBasemap('street', 0);
+      syncMapVisibility();
+      showToast('Satellite imagery unavailable — switched to Street map.');
+    } else if (isLeafletMode()) {
+      mapMode = 'radar';
+      mountedMapMode = null;
+      syncMapVisibility();
+      renderRadarMap(getSelectedDevice());
+      showToast('Map tiles unavailable offline — switched to Tactical Radar.');
+    }
+  });
+
+  layer.addTo(leafletMap);
+  activeTileLayer = layer;
+
+  if (provider.overlay) {
+    activeOverlayLayer = window.L.tileLayer(provider.overlay.url, provider.overlay.options).addTo(leafletMap);
+  }
+}
+
 function ensureLeaflet() {
   if (typeof window.L !== 'object') return false;
   if (!leafletMap) {
     leafletMap = window.L.map('leafletMap', { zoomControl: true }).setView([17.444, 78.376], 15);
-    const tileLayer = window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors'
-    });
-    tileLayer.on('tileerror', () => {
-      tileErrorCount += 1;
-      if (tileErrorCount >= 4 && mapMode === 'leaflet') {
-        mapMode = 'radar';
-        syncMapVisibility();
-        renderRadarMap(getSelectedDevice());
-        showToast('Map tiles unavailable offline — switched to Tactical Radar.');
-      }
-    });
-    tileLayer.addTo(leafletMap);
+    mountBasemap(isLeafletMode() ? mapMode : 'street', 0);
     leafletLayerGroup = window.L.layerGroup().addTo(leafletMap);
+  } else if (isLeafletMode() && mountedMapMode !== mapMode) {
+    mountBasemap(mapMode, 0);
   }
   return true;
 }
@@ -223,18 +395,28 @@ function ensureLeaflet() {
 function syncMapVisibility() {
   const leafEl = el('leafletMap');
   const radEl = el('radarCanvas');
-  const btn = el('toggleMapModeBtn');
+  const leafletAvailable = typeof window.L === 'object';
+  const showLeaflet = isLeafletMode();
 
-  if (mapMode === 'leaflet' && typeof window.L === 'object') {
+  if (showLeaflet) {
     leafEl.classList.remove('hidden');
     radEl.classList.add('hidden');
-    btn.textContent = 'Switch to Tactical Radar';
-    if (leafletMap) setTimeout(() => leafletMap.invalidateSize(), 50);
+    if (leafletMap) {
+      leafletMap.invalidateSize();
+      setTimeout(() => leafletMap.invalidateSize(), 50);
+    }
   } else {
     leafEl.classList.add('hidden');
     radEl.classList.remove('hidden');
-    btn.textContent = typeof window.L === 'object' ? 'Switch to Street Map' : 'Tactical Radar (Offline Ready)';
   }
+
+  document.querySelectorAll('.map-mode-btn').forEach((btn) => {
+    const mode = btn.dataset.mapMode;
+    const active = showLeaflet ? mode === mapMode : mode === 'radar';
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.disabled = !leafletAvailable && mode !== 'radar';
+  });
 }
 
 function renderLeafletMap(device) {
@@ -644,7 +826,22 @@ function renderTelemetry(device) {
     el('statBattery').textContent = '—';
     el('statCoords').textContent = '—';
     el('statLastSeen').textContent = '—';
+    el('addressHeadline').textContent = 'Reverse-Geocoded Street Address';
+    el('addressSubline').textContent = 'Register or load a demo device to see live telemetry.';
+    el('googleMapsLink').href = '#';
+    el('appleMapsLink').href = '#';
+    el('recoveryConfidenceBadge').textContent = 'STANDBY';
+    el('recoverySummaryText').textContent = 'No device selected yet.';
+    el('recoveryStatsRow').textContent = '';
+    el('dwellHotspotsRow').textContent = '';
+    el('resetDemoBtn').classList.add('hidden');
     renderCommandsAndGeofences(null);
+    syncMapVisibility();
+    if (isLeafletMode()) {
+      renderLeafletMap(null);
+    } else {
+      renderRadarMap(null);
+    }
     return;
   }
 
@@ -698,7 +895,7 @@ function renderTelemetry(device) {
   renderCommandsAndGeofences(device);
 
   syncMapVisibility();
-  if (mapMode === 'leaflet' && typeof window.L === 'object') {
+  if (isLeafletMode()) {
     renderLeafletMap(device);
   } else {
     renderRadarMap(device);
@@ -716,6 +913,8 @@ function renderQrAndFinderTab(device) {
     el('finderPortalAnchor').textContent = 'No device selected';
     el('finderReportsList').replaceChildren();
     el('finderCountBadge').textContent = '0 reports';
+    el('emergencySharesList').replaceChildren();
+    el('returnNoteEditor').value = '';
     return;
   }
 
@@ -831,6 +1030,9 @@ function renderPrivacyTab(device) {
     el('privacyConsentTs').textContent = '—';
     el('privacyInterval').textContent = '—';
     el('auditLogList').replaceChildren();
+    el('webhookDeliveriesList').replaceChildren();
+    el('webhookUrlInput').value = '';
+    el('webhookSecretInput').value = '';
     return;
   }
 
@@ -897,7 +1099,7 @@ function renderPrivacyTab(device) {
           try {
             await apiFetch(`/api/owner/webhooks/${encodeURIComponent(w.id)}/retry`, { method: 'POST' });
             showToast('Webhook delivery retried.');
-            init();
+            await loadOwnerWorkspace();
           } catch (err) {
             showToast(err.message);
           }
@@ -988,7 +1190,7 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
     el(btn.dataset.tab).classList.remove('hidden');
     if (btn.dataset.tab === 'mapTab') {
       syncMapVisibility();
-      if (mapMode === 'radar') renderRadarMap(getSelectedDevice());
+      if (!isLeafletMode()) renderRadarMap(getSelectedDevice());
     }
     if (btn.dataset.tab === 'privacyTab') {
       refreshEngineMetrics();
@@ -1107,14 +1309,21 @@ el('geofenceForm').addEventListener('submit', async (e) => {
   }
 });
 
-el('toggleMapModeBtn').addEventListener('click', () => {
-  if (typeof window.L !== 'object') {
-    mapMode = 'radar';
-    showToast('Leaflet tiles unavailable offline; using Tactical Radar.');
-  } else {
-    mapMode = mapMode === 'leaflet' ? 'radar' : 'leaflet';
-  }
-  renderTelemetry(getSelectedDevice());
+document.querySelectorAll('.map-mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const requested = btn.dataset.mapMode;
+    if (requested !== 'radar' && typeof window.L !== 'object') {
+      mapMode = 'radar';
+      showToast('Leaflet tiles unavailable offline; using Tactical Radar.');
+    } else {
+      mapMode = requested || 'street';
+      if (isLeafletMode() && leafletMap && (mountedMapMode !== mapMode || tileErrorCount >= 4)) {
+        if (mapMode === 'street') osmTileVerified = false;
+        mountBasemap(mapMode, 0);
+      }
+    }
+    renderTelemetry(getSelectedDevice());
+  });
 });
 
 el('copyCoordsBtn').addEventListener('click', async () => {
@@ -1384,8 +1593,94 @@ el('firestoreSyncForm').addEventListener('submit', async (e) => {
   }
 });
 
+function closeEventStream() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function setAuthTab(tab) {
+  const isRegister = tab === 'register';
+  el('authTabLoginBtn').classList.toggle('active', !isRegister);
+  el('authTabRegisterBtn').classList.toggle('active', isRegister);
+  el('authTabLoginBtn').setAttribute('aria-selected', isRegister ? 'false' : 'true');
+  el('authTabRegisterBtn').setAttribute('aria-selected', isRegister ? 'true' : 'false');
+  el('authLoginForm').classList.toggle('hidden', isRegister);
+  el('authRegisterForm').classList.toggle('hidden', !isRegister);
+  clearAuthError();
+}
+
+function showAuthError(message) {
+  const box = el('authErrorBox');
+  box.textContent = message;
+  box.classList.remove('hidden');
+}
+
+function clearAuthError() {
+  const box = el('authErrorBox');
+  box.textContent = '';
+  box.classList.add('hidden');
+}
+
+function clearWorkspaceState() {
+  closeEventStream();
+  devices = [];
+  selectedDeviceId = null;
+  firestoreOverridePoint = null;
+  el('newDeviceFormPanel').classList.add('hidden');
+  el('auditVerifyStatus').textContent = 'Click "Verify Chain" to check SHA-256 continuity.';
+}
+
+function showAuthGate({ mode = 'login', allowCancelLocal = false, message = '' } = {}) {
+  closeEventStream();
+  el('appShell').classList.add('hidden');
+  el('sseStatusPill').classList.add('hidden');
+  el('openNewDeviceBtn').classList.add('hidden');
+  el('accountControlBar').classList.add('hidden');
+  el('authGateSection').classList.remove('hidden');
+  el('authFirstRunNotice').classList.toggle('hidden', Boolean(authState.hasRegisteredUsers));
+  el('authCancelLocalBtn').classList.toggle('hidden', !allowCancelLocal);
+
+  setAuthTab(mode);
+  if (message) {
+    showAuthError(message);
+  }
+  const focusTarget = mode === 'register' ? el('authRegIdentifier') : el('authLoginIdentifier');
+  setTimeout(() => focusTarget?.focus(), 0);
+}
+
+function showDashboardShell() {
+  el('authGateSection').classList.add('hidden');
+  el('appShell').classList.remove('hidden');
+  el('sseStatusPill').classList.remove('hidden');
+  el('openNewDeviceBtn').classList.remove('hidden');
+  el('accountControlBar').classList.remove('hidden');
+
+  const isLoopback = authState.mode === 'loopback';
+  const label = isLoopback
+    ? 'Local Mode'
+    : (authState.user?.displayName || authState.user?.username || 'Owner');
+  el('accountIdentityBadge').textContent = label;
+  el('openAuthGateBtn').classList.toggle('hidden', !isLoopback);
+  el('signOutBtn').classList.toggle('hidden', isLoopback);
+}
+
+function handleSessionExpired() {
+  if (!authState.authenticated && !el('authGateSection').classList.contains('hidden')) {
+    return;
+  }
+  authState.authenticated = false;
+  authState.mode = null;
+  authState.user = null;
+  clearWorkspaceState();
+  showAuthGate({ mode: 'login', message: 'Your session expired. Please sign in again.' });
+}
+
 function connectEventStream() {
+  closeEventStream();
   const source = new EventSource('/api/events');
+  eventSource = source;
   source.addEventListener('connected', () => {
     el('sseStatusText').textContent = 'Live Recovery Stream Active';
   });
@@ -1426,10 +1721,134 @@ function connectEventStream() {
   };
 }
 
-async function init() {
-  renderChecklist();
-  updateFirestoreCurlPreview();
+el('authTabLoginBtn').addEventListener('click', () => setAuthTab('login'));
+el('authTabRegisterBtn').addEventListener('click', () => setAuthTab('register'));
+el('switchToRegisterBtn').addEventListener('click', () => setAuthTab('register'));
+el('switchToLoginBtn').addEventListener('click', () => setAuthTab('login'));
 
+el('openAuthGateBtn').addEventListener('click', () => {
+  showAuthGate({
+    mode: authState.hasRegisteredUsers ? 'login' : 'register',
+    allowCancelLocal: authState.mode === 'loopback'
+  });
+});
+
+el('authCancelLocalBtn').addEventListener('click', () => {
+  showDashboardShell();
+  renderAll();
+  connectEventStream();
+});
+
+document.querySelectorAll('.password-toggle-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const target = el(btn.dataset.toggleTarget);
+    if (!target) return;
+    const nextType = target.type === 'password' ? 'text' : 'password';
+    target.type = nextType;
+    btn.textContent = nextType === 'password' ? 'Show' : 'Hide';
+  });
+});
+
+el('authLoginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  clearAuthError();
+  const submitBtn = el('authLoginSubmitBtn');
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Signing in...';
+  try {
+    const res = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        identifier: el('authLoginIdentifier').value.trim(),
+        password: el('authLoginPassword').value
+      })
+    });
+    authState = {
+      ...authState,
+      authenticated: true,
+      mode: 'cookie-session',
+      hasRegisteredUsers: true,
+      user: res.user
+    };
+    el('authLoginForm').reset();
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast(`Signed in as ${res.user.displayName || res.user.username}.`);
+  } catch (err) {
+    showAuthError(err.message || 'Sign in failed.');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Sign In to Vault';
+  }
+});
+
+el('authRegisterForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  clearAuthError();
+  const password = el('authRegPassword').value;
+  const confirm = el('authRegConfirm').value;
+  if (password !== confirm) {
+    showAuthError('Passwords do not match.');
+    return;
+  }
+
+  const submitBtn = el('authRegisterSubmitBtn');
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Creating account...';
+  try {
+    const res = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: el('authRegIdentifier').value.trim(),
+        displayName: el('authRegDisplayName').value.trim() || undefined,
+        password
+      })
+    });
+    authState = {
+      ...authState,
+      authenticated: true,
+      mode: 'cookie-session',
+      hasRegisteredUsers: true,
+      user: res.user
+    };
+    el('authRegisterForm').reset();
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast(`Account created for ${res.user.displayName || res.user.username}.`);
+  } catch (err) {
+    showAuthError(err.message || 'Account creation failed.');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Create Private Vault Account';
+  }
+});
+
+el('signOutBtn').addEventListener('click', async () => {
+  try {
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Proceed with local cleanup even if server logout call failed.
+  }
+  clearWorkspaceState();
+  const me = await apiFetch('/api/auth/me').catch(() => ({
+    authenticated: false,
+    mode: null,
+    requireAuth: true,
+    hasRegisteredUsers: true,
+    user: null
+  }));
+  authState = me;
+  if (!me.authenticated) {
+    showAuthGate({ mode: 'login' });
+    showToast('Signed out of EchoTrace vault.');
+  } else {
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast('Signed out to local mode.');
+  }
+});
+
+async function loadOwnerWorkspace() {
   const [devRes, netRes] = await Promise.all([
     apiFetch('/api/owner/devices'),
     apiFetch('/api/owner/network-info').catch(() => ({ port: 4173, lanAddresses: [] }))
@@ -1464,8 +1883,22 @@ async function init() {
   connectEventStream();
 }
 
+async function init() {
+  renderChecklist();
+  updateFirestoreCurlPreview();
+
+  authState = await apiFetch('/api/auth/me');
+  if (!authState.authenticated) {
+    showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    return;
+  }
+
+  showDashboardShell();
+  await loadOwnerWorkspace();
+}
+
 window.addEventListener('resize', () => {
-  if (mapMode === 'radar') {
+  if (!isLeafletMode()) {
     renderRadarMap(getSelectedDevice());
   }
 });

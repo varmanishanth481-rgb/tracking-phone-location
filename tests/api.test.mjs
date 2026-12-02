@@ -262,6 +262,24 @@ test('End-to-end API flow: SQLite vault, token rotation, geofence breach, comman
 
     const watchPage = await fetch(`${ctx.baseUrl}/watch/${share.token}`);
     assert.equal(watchPage.status, 200);
+    assert.equal(watchPage.headers.get('referrer-policy'), 'no-referrer');
+
+    const dashboardPage = await fetch(`${ctx.baseUrl}/`);
+    assert.equal(dashboardPage.status, 200);
+    assert.equal(dashboardPage.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    const dashboardCsp = dashboardPage.headers.get('content-security-policy') || '';
+    assert.ok(dashboardCsp.includes('https://tile.openstreetmap.org'));
+    assert.ok(dashboardCsp.includes('https://*.tile.openstreetmap.org'));
+    assert.ok(dashboardCsp.includes('https://*.basemaps.cartocdn.com'));
+    assert.ok(dashboardCsp.includes('https://server.arcgisonline.com'));
+
+    const beaconPage = await fetch(`${ctx.baseUrl}/beacon`);
+    assert.equal(beaconPage.status, 200);
+    assert.equal(beaconPage.headers.get('referrer-policy'), 'no-referrer');
+
+    const finderPage = await fetch(`${ctx.baseUrl}/found/${device.finderCode}`);
+    assert.equal(finderPage.status, 200);
+    assert.equal(finderPage.headers.get('referrer-policy'), 'no-referrer');
 
     const promRes = await fetch(`${ctx.baseUrl}/api/owner/metrics/prometheus`, {
       headers: { 'x-owner-key': ctx.ownerKey }
@@ -324,6 +342,116 @@ test('End-to-end API flow: SQLite vault, token rotation, geofence breach, comman
     assert.ok(sseBuffer.includes('event: connected'));
     assert.ok(sseBuffer.includes('event: device_updated'));
     sseAbort.abort();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private device isolation', async () => {
+  const ctx = await startTestServer();
+  try {
+    // 1. Unauthenticated caller sees authenticated=false and is blocked from /api/owner/*
+    const meAnon = await (await fetch(`${ctx.baseUrl}/api/auth/me`)).json();
+    assert.equal(meAnon.authenticated, false);
+    assert.equal(meAnon.requireAuth, true);
+    assert.equal(meAnon.hasRegisteredUsers, false);
+
+    const blockedRes = await fetch(`${ctx.baseUrl}/api/owner/devices`);
+    assert.equal(blockedRes.status, 403);
+    assert.equal((await blockedRes.json()).code, 'OWNER_AUTH_REQUIRED');
+
+    // Dashboard HTML contains Sign In / Sign Up UI
+    const html = await (await fetch(`${ctx.baseUrl}/`)).text();
+    assert.ok(html.includes('id="authGateSection"'));
+    assert.ok(html.includes('id="authLoginForm"'));
+    assert.ok(html.includes('id="authRegisterForm"'));
+
+    // 2. User A signs up with email & displayName and gets HttpOnly cookie + bearer sessionToken
+    const regA = await fetch(`${ctx.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'usera@example.com',
+        displayName: 'User Alpha',
+        password: 'AlphaPassword123'
+      })
+    });
+    assert.equal(regA.status, 201);
+    const cookieA = (regA.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieA.startsWith('echotrace_session='));
+    const bodyA = await regA.json();
+    assert.equal(bodyA.user.email, 'usera@example.com');
+    assert.equal(bodyA.user.displayName, 'User Alpha');
+
+    // User A creates a private device + demo device using cookie auth
+    const createA = await fetch(`${ctx.baseUrl}/api/owner/devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ name: 'Alpha Private Phone', platform: 'android' })
+    });
+    assert.equal(createA.status, 201);
+    const { device: devA } = await createA.json();
+
+    const demoA = await fetch(`${ctx.baseUrl}/api/owner/devices/demo`, {
+      method: 'POST',
+      headers: { Cookie: cookieA }
+    });
+    assert.equal(demoA.status, 201);
+
+    // 3. User B can independently sign up and has completely isolated devices
+    const regB = await fetch(`${ctx.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'user_beta', password: 'BetaPassword123' })
+    });
+    assert.equal(regB.status, 201);
+    const { sessionToken: tokenB } = await regB.json();
+
+    const listB = await (await fetch(`${ctx.baseUrl}/api/owner/devices`, {
+      headers: { Authorization: `Bearer ${tokenB}` }
+    })).json();
+    assert.equal(listB.devices.length, 0);
+
+    // User B is blocked from reading/modifying/deleting/exporting User A's device
+    const patchDenied = await fetch(`${ctx.baseUrl}/api/owner/devices/${devA.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ name: 'Hijacked' })
+    });
+    assert.equal(patchDenied.status, 403);
+
+    const metricsB = await (await fetch(`${ctx.baseUrl}/api/owner/metrics`, {
+      headers: { Authorization: `Bearer ${tokenB}` }
+    })).json();
+    assert.equal(metricsB.database.counts.devices, 0);
+
+    // 4. User A logs out -> cookie cleared, then logs back in
+    const logoutRes = await fetch(`${ctx.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookieA }
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+
+    const badLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'usera@example.com', password: 'WrongPassword123' })
+    });
+    assert.equal(badLogin.status, 401);
+
+    const loginA = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'usera@example.com', password: 'AlphaPassword123' })
+    });
+    assert.equal(loginA.status, 200);
+    const { sessionToken: tokenA2 } = await loginA.json();
+
+    const listA = await (await fetch(`${ctx.baseUrl}/api/owner/devices`, {
+      headers: { Authorization: `Bearer ${tokenA2}` }
+    })).json();
+    assert.equal(listA.devices.length, 2);
   } finally {
     await ctx.close();
   }

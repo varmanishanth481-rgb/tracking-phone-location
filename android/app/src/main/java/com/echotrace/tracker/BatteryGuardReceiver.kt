@@ -19,6 +19,8 @@ class BatteryGuardReceiver : BroadcastReceiver() {
         val sosIntent = Intent(context, LocationTrackerService::class.java).apply {
             action = LocationTrackerService.ACTION_LAST_GASP_SOS
         }
-        ContextCompat.startForegroundService(context, sosIntent)
+        runCatching {
+            ContextCompat.startForegroundService(context, sosIntent)
+        }
     }
 }

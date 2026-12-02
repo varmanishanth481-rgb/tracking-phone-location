@@ -40,7 +40,7 @@ const CSP_POLICY = [
   "default-src 'self'",
   "script-src 'self' https://unpkg.com",
   "style-src 'self' 'unsafe-inline' https://unpkg.com",
-  "img-src 'self' data: https://*.tile.openstreetmap.org https://unpkg.com",
+  "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com https://unpkg.com",
   "connect-src 'self' ws: wss: https://firestore.googleapis.com",
   "frame-ancestors 'self'",
   "base-uri 'self'"
@@ -161,37 +161,55 @@ function isSameOriginOrDirect(req) {
   return true;
 }
 
-function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth }) {
+function isSecureRequest(req) {
+  return Boolean(req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https');
+}
+
+function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store }) {
   const suppliedKey = req.headers['x-owner-key'];
   if (typeof suppliedKey === 'string' && ownerKey) {
     const a = Buffer.from(suppliedKey, 'utf8');
     const b = Buffer.from(ownerKey, 'utf8');
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return { authorized: true, mode: 'owner-key', user: { id: 'owner-key', username: 'owner', role: 'owner' } };
-    }
-  }
-
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    const claims = sessionSigner.verify(authHeader.slice(7).trim());
-    if (claims?.kind === 'owner_session') {
-      return { authorized: true, mode: 'bearer-session', user: claims.user };
+      return {
+        authorized: true,
+        mode: 'owner-key',
+        ownerUid: null,
+        user: { id: 'owner-key', username: 'owner', displayName: 'Master Owner Key', role: 'owner' }
+      };
     }
   }
 
   const cookies = parseCookies(req.headers.cookie);
+  const authHeader = req.headers.authorization;
+  const candidateTokens = [];
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    candidateTokens.push({ mode: 'bearer-session', token: authHeader.slice(7).trim() });
+  }
   if (cookies[SESSION_COOKIE_NAME]) {
-    const claims = sessionSigner.verify(cookies[SESSION_COOKIE_NAME]);
-    if (claims?.kind === 'owner_session') {
-      return { authorized: true, mode: 'cookie-session', user: claims.user };
+    candidateTokens.push({ mode: 'cookie-session', token: cookies[SESSION_COOKIE_NAME] });
+  }
+
+  for (const candidate of candidateTokens) {
+    const claims = sessionSigner.verify(candidate.token);
+    if (claims?.kind === 'owner_session' && claims?.user?.id) {
+      const user = store ? store.getUserById(claims.user.id) : claims.user;
+      if (user) {
+        return { authorized: true, mode: candidate.mode, ownerUid: user.id, user };
+      }
     }
   }
 
   if (!requireAuth && isSameOriginOrDirect(req) && isLoopbackAddress(req.socket?.remoteAddress)) {
-    return { authorized: true, mode: 'loopback', user: { id: 'owner-local', username: 'local-owner', role: 'owner' } };
+    return {
+      authorized: true,
+      mode: 'loopback',
+      ownerUid: null,
+      user: { id: 'owner-local', username: 'local-owner', displayName: 'Local Owner', role: 'owner' }
+    };
   }
 
-  return { authorized: false, mode: null, user: null };
+  return { authorized: false, mode: null, ownerUid: null, user: null };
 }
 
 function isWatchUnlocked(req, shareToken, sessionSigner) {
@@ -223,6 +241,10 @@ async function serveStaticFile(req, res, webDir, relativePath) {
   try {
     const content = await fs.readFile(resolvedTarget);
     const ext = path.extname(resolvedTarget).toLowerCase();
+    // OSM tile servers reject requests without a Referer header; keep no-referrer on token-bearing pages.
+    const referrerPolicy = ext === '.html' && relativePath !== 'index.html'
+      ? 'no-referrer'
+      : 'strict-origin-when-cross-origin';
     const extraSecurity = ext === '.html'
       ? {
           'Content-Security-Policy': CSP_POLICY,
@@ -233,7 +255,7 @@ async function serveStaticFile(req, res, webDir, relativePath) {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'SAMEORIGIN',
-      'Referrer-Policy': 'no-referrer',
+      'Referrer-Policy': referrerPolicy,
       ...extraSecurity
     });
   } catch (err) {
@@ -250,7 +272,7 @@ export function createAppServer({
   dataDir = path.resolve(process.cwd(), 'data'),
   ownerKey = generateToken('own_'),
   sessionSecret = '',
-  requireAuth = false,
+  requireAuth = true,
   geocodeOptions = {},
   watchdogIntervalMs = 30_000,
   enableWatchdog = true,
@@ -268,15 +290,19 @@ export function createAppServer({
   }
 
   function broadcastAll(eventName, payload) {
+    const targetUid = payload?.device?.uid || payload?.uid || payload?.ownerUid || null;
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const client of sseClients) {
+      if (client.ownerUid && targetUid && client.ownerUid !== targetUid) {
+        continue;
+      }
       try {
-        client.write(frame);
+        client.res.write(frame);
       } catch {
         sseClients.delete(client);
       }
     }
-    wsHub.broadcastOwner({ type: eventName, ...payload });
+    wsHub.broadcastOwner({ type: eventName, ...payload }, targetUid);
     if (payload?.device?.id) {
       wsHub.broadcastWatch(payload.device.id, {
         type: eventName,
@@ -360,7 +386,7 @@ export function createAppServer({
   const keepaliveTimer = setInterval(() => {
     for (const client of sseClients) {
       try {
-        client.write(': keepalive\n\n');
+        client.res.write(': keepalive\n\n');
       } catch {
         sseClients.delete(client);
       }
@@ -401,28 +427,21 @@ export function createAppServer({
         });
       }
 
-      /* ---------- Optional Multi-User Auth Endpoints ---------- */
+      /* ---------- Multi-User Auth Endpoints ---------- */
       if (method === 'POST' && pathname === '/api/auth/register') {
         const limit = authLimiter.check(`reg:${clientIp}`);
         if (!limit.allowed) {
           return sendJson(req, res, 429, { error: 'Too many registration attempts.', code: 'RATE_LIMITED' });
         }
-        // If users already exist, require existing owner auth to add extra users
-        if (store.hasRegisteredUsers()) {
-          const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
-          if (!auth.authorized) {
-            return sendJson(req, res, 403, { error: 'Only an authenticated owner can register additional accounts.', code: 'FORBIDDEN' });
-          }
-        }
         const body = await readJsonBody(req);
         const user = await store.registerOwnerUser(body);
-        const token = sessionSigner.sign({ kind: 'owner_session', user });
+        const token = sessionSigner.sign({ kind: 'owner_session', user: { id: user.id, username: user.username, role: user.role } });
         return sendJson(
           req,
           res,
           201,
           { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token) }
+          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req)) }
         );
       }
 
@@ -434,15 +453,15 @@ export function createAppServer({
         const body = await readJsonBody(req);
         const user = await store.authenticateOwnerUser(body);
         if (!user) {
-          return sendJson(req, res, 401, { error: 'Invalid username or password.', code: 'INVALID_CREDENTIALS' });
+          return sendJson(req, res, 401, { error: 'Invalid username/email or password.', code: 'INVALID_CREDENTIALS' });
         }
-        const token = sessionSigner.sign({ kind: 'owner_session', user });
+        const token = sessionSigner.sign({ kind: 'owner_session', user: { id: user.id, username: user.username, role: user.role } });
         return sendJson(
           req,
           res,
           200,
           { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token) }
+          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req)) }
         );
       }
 
@@ -451,7 +470,7 @@ export function createAppServer({
       }
 
       if (method === 'GET' && pathname === '/api/auth/me') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
         return sendJson(req, res, 200, {
           authenticated: auth.authorized,
           mode: auth.mode,
@@ -462,7 +481,7 @@ export function createAppServer({
       }
 
       if (method === 'GET' && pathname === '/api/events') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, { error: 'Owner authorization required for live stream.', code: 'FORBIDDEN' });
         }
@@ -473,21 +492,27 @@ export function createAppServer({
           'X-Content-Type-Options': 'nosniff'
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), requestId })}\n\n`);
-        sseClients.add(res);
+        const sseClient = { res, ownerUid: auth.ownerUid };
+        sseClients.add(sseClient);
         req.on('close', () => {
-          sseClients.delete(res);
+          sseClients.delete(sseClient);
         });
         return;
       }
 
       /* ---------- Owner API Endpoints ---------- */
       if (pathname.startsWith('/api/owner/')) {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, {
-            error: 'Owner authorization required (use localhost, session login, or x-owner-key).',
+            error: 'Owner authorization required (sign in or provide x-owner-key).',
             code: 'OWNER_AUTH_REQUIRED'
           });
+        }
+
+        const ownerDeviceIdMatch = pathname.match(/^\/api\/owner\/devices\/([^/]+)(?:\/|$)/);
+        if (ownerDeviceIdMatch && !(method === 'POST' && pathname === '/api/owner/devices/demo')) {
+          store.getDeviceRowOrThrow(ownerDeviceIdMatch[1], auth.ownerUid);
         }
 
         if (method === 'GET' && pathname === '/api/owner/metrics') {
@@ -499,7 +524,7 @@ export function createAppServer({
               responseTimeMs: Date.now() - reqStartMs
             },
             websocket: wsHub.getStats(),
-            database: store.db.getStats(),
+            database: store.db.getStats({ ownerUid: auth.ownerUid }),
             watchdog: watchdog.getStats(),
             rateLimits: {
               finderRejected: finderLimiter.rejectedCount,
@@ -562,7 +587,7 @@ export function createAppServer({
         }
 
         if (method === 'GET' && pathname === '/api/owner/devices') {
-          const list = store.listDevices().map((d) => ({
+          const list = store.listDevices({ ownerUid: auth.ownerUid }).map((d) => ({
             ...d,
             wsConnected: wsHub.isBeaconConnected(d.id)
           }));
@@ -571,7 +596,15 @@ export function createAppServer({
 
         if (method === 'POST' && pathname === '/api/owner/devices') {
           const body = await readJsonBody(req);
-          const created = await store.createDevice(body);
+          const ownerUid = auth.ownerUid || body?.uid || 'owner-local';
+          const created = await store.createDevice({ ...body, uid: ownerUid });
+          broadcastAll('device_created', { device: created });
+          return sendJson(req, res, 201, { device: created });
+        }
+
+        if (method === 'POST' && pathname === '/api/owner/devices/demo') {
+          const ownerUid = auth.ownerUid || 'owner-local';
+          const created = store.createDemoDevice({ uid: ownerUid });
           broadcastAll('device_created', { device: created });
           return sendJson(req, res, 201, { device: created });
         }
@@ -586,7 +619,7 @@ export function createAppServer({
             return sendJson(req, res, 200, { device: updated });
           }
           if (method === 'DELETE') {
-            const result = await store.deleteDevice(deviceId);
+            const result = await store.deleteDevice(deviceId, auth.ownerUid);
             broadcastAll('device_deleted', result);
             return sendJson(req, res, 200, result);
           }
@@ -697,7 +730,7 @@ export function createAppServer({
 
         const webhookRetryMatch = pathname.match(/^\/api\/owner\/webhooks\/([^/]+)\/retry$/);
         if (webhookRetryMatch && method === 'POST') {
-          const outboxRow = store.retryWebhookDelivery(webhookRetryMatch[1]);
+          const outboxRow = store.retryWebhookDelivery(webhookRetryMatch[1], { ownerUid: auth.ownerUid });
           const outcome = await watchdog.deliverOutboxRow(outboxRow);
           return sendJson(req, res, outcome.sent ? 200 : 502, outcome);
         }
@@ -747,7 +780,7 @@ export function createAppServer({
       }
 
       if (method === 'POST' && pathname === '/api/geocode/reverse') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, { error: 'Owner authorization required.', code: 'FORBIDDEN' });
         }
@@ -821,7 +854,7 @@ export function createAppServer({
 
         broadcastAll('device_updated', { device: result.device });
         if (result.alerts.length > 0) {
-          broadcastAll('anomaly_alert', { deviceId: result.device.id, alerts: result.alerts });
+          broadcastAll('anomaly_alert', { deviceId: result.device.id, uid: result.device.uid, alerts: result.alerts });
           if (result.webhookConfig?.url) {
             watchdog
               .enqueueAndDeliver(result.device.id, result.webhookConfig, 'device.alert', {
@@ -860,7 +893,7 @@ export function createAppServer({
 
         broadcastAll('device_updated', { device: result.device });
         if (result.alerts.length > 0) {
-          broadcastAll('anomaly_alert', { deviceId: result.device.id, alerts: result.alerts });
+          broadcastAll('anomaly_alert', { deviceId: result.device.id, uid: result.device.uid, alerts: result.alerts });
         }
 
         return sendJson(req, res, 200, {
@@ -990,13 +1023,13 @@ export function createAppServer({
       const pathname = decodeURIComponent(url.pathname);
 
       if (pathname === '/ws/owner') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;
         }
-        wsHub.acceptUpgrade(req, socket, head, { role: 'owner' });
+        wsHub.acceptUpgrade(req, socket, head, { role: 'owner', ownerUid: auth.ownerUid });
         return;
       }
 
@@ -1046,7 +1079,7 @@ export function createAppServer({
     clearInterval(keepaliveTimer);
     for (const client of sseClients) {
       try {
-        client.end();
+        client.res.end();
       } catch {
         // Ignore already-closed connections.
       }
@@ -1064,7 +1097,7 @@ export function createAppServer({
     clearInterval(keepaliveTimer);
     for (const client of sseClients) {
       try {
-        client.end();
+        client.res.end();
       } catch {
         // Ignore already-closed connections.
       }
