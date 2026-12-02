@@ -1,0 +1,13 @@
+{
+  "name": "echotrace-recovery-vault",
+  "version": "1.0.0",
+  "description": "Consent-first cross-platform lost phone recovery command center, reverse-geocoding engine, dead-reckoning offline predictor, Lock-Screen QR finder drop-off, Android Kotlin service, and Firebase Firestore integration.",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

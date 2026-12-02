@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Found Device Drop-Off — EchoTrace Safe Return</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">ET</div>
+      <div>
+        <div class="brand-title">Safe Device Return Portal</div>
+        <div class="brand-sub">Privacy-Isolated Good Samaritan Handoff</div>
+      </div>
+    </div>
+    <span class="badge badge-emerald">PRIVACY PROTECTED</span>
+  </header>
+
+  <main class="mobile-container">
+    <section id="finderLoadingCard" class="panel">
+      Loading device return card...
+    </section>
+
+    <section id="finderCard" class="panel stack-md hidden">
+      <div>
+        <div class="badge badge-demo" style="margin-bottom: 6px;">REGISTERED LOST DEVICE</div>
+        <h2 id="finderDeviceLabel" class="panel-title" style="font-size: 1.2rem;">Device</h2>
+        <p id="finderOwnerNote" class="panel-sub" style="margin-top: 6px; color: var(--text-primary);"></p>
+      </div>
+
+      <div class="alert-banner alert-info" style="font-size: 0.8rem;">
+        Thank you for helping return this phone. This page reveals zero private owner information &mdash; it only sends your optional pickup note or current location pin straight to the owner.
+      </div>
+
+      <form id="finderForm" class="stack-sm">
+        <div>
+          <label class="field-label" for="finderNoteInput">Where can the owner pick up the device?</label>
+          <textarea id="finderNoteInput" class="textarea" rows="3" maxlength="280" placeholder="e.g. Left with the security desk at Main Lobby / Cafe counter..." required></textarea>
+        </div>
+
+        <div>
+          <label class="field-label" for="finderContactInput">Optional Safe Contact Hint (desk ext, email, etc.)</label>
+          <input id="finderContactInput" class="input" type="text" maxlength="120" placeholder="Optional: Security Desk Ext 204" />
+        </div>
+
+        <div class="stack-sm">
+          <div class="row-wrap">
+            <button id="attachGpsBtn" class="btn btn-sm" type="button">Attach My Current GPS Pin (Optional)</button>
+            <span id="finderGpsStatus" style="font-size: 0.78rem; color: var(--text-secondary);">No GPS attached</span>
+          </div>
+        </div>
+
+        <button id="submitFinderBtn" class="btn btn-emerald" type="submit">Notify Owner Safely</button>
+      </form>
+
+      <div id="finderSuccessBox" class="alert-banner alert-emerald hidden"></div>
+      <div id="finderErrorBox" class="alert-banner alert-sos hidden"></div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/found.js"></script>
+</body>
+</html>

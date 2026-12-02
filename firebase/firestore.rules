@@ -1,0 +1,233 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users (namespace container only)
+// Document ID: {userId}
+// Notes:
+//   - Client code never reads or writes /users/{userId} directly.
+//   - Subcollections below must NOT depend on exists(/users/{userId})
+//     because Android writes directly into subcollections.
+//
+// Collection: users/{userId}/consent
+// Document ID: status
+// Fields:
+//   - uid: string (required, immutable, == userId == request.auth.uid, 1..128 chars) - Owner Firebase Auth UID
+//   - accepted: bool (required) - Whether explicit foreground tracking consent is active
+//   - retentionMode: string (required, enum: ['current_only', 'trail_24h']) - Active data retention policy
+//   - purpose: string (required, 1..200 chars) - Human-readable consent purpose string
+//   - updatedAt: timestamp (required, recent server timestamp) - Last consent mutation timestamp
+//
+// Collection: users/{userId}/last_location
+// Document ID: current
+// Fields:
+//   - uid: string (required, immutable, == userId == request.auth.uid, 1..128 chars) - Owner Firebase Auth UID
+//   - lat: number (required, -90..90) - Latitude in decimal degrees
+//   - lng: number (required, -180..180) - Longitude in decimal degrees
+//   - accuracyMeters: number (required, 0..100000) - Horizontal accuracy radius in meters
+//   - batteryPct: number (required, 0..100) - Device battery percentage
+//   - isCharging: bool (required) - Whether device is currently charging
+//   - speedMps: number (required, 0..350) - Ground speed in meters per second
+//   - headingDeg: number (required, 0..360) - Bearing / heading in degrees
+//   - eventType: string (required, enum: ['heartbeat', 'last_gasp_sos']) - Telemetry trigger type
+//   - ts: timestamp (required, recent server timestamp) - Fix capture timestamp
+//   - address: string (optional, 1..250 chars) - Reverse-geocoded street address snapshot
+//
+// Collection: users/{userId}/trail_24h
+// Document ID: {pointId} (auto-generated ID, 1..128 chars)
+// Fields:
+//   - Same schema as users/{userId}/last_location/current.
+//   - Append-only history: create, read (get/list), and delete (GDPR/CCPA erasure) allowed;
+//     in-place updates are denied to preserve breadcrumb integrity.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request carries a verified Firebase Auth identity
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated caller owns the path scoped by {userId}
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated caller owns an existing document via its uid field
+    function isDocOwner() {
+      return isAuthenticated() &&
+             resource != null &&
+             'uid' in resource.data &&
+             resource.data.uid == request.auth.uid;
+    }
+
+    // Verify uid field matches caller on create (when present)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             (resource != null &&
+              'uid' in resource.data &&
+              request.resource.data.uid == resource.data.uid);
+    }
+
+    // Validate required fields exist on the post-write document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only explicitly permitted fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields did not change on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate optional string field (absent, or string within bounded length)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate timestamp is logically valid, not in the future, and within 5 minutes
+    // (FieldValue.serverTimestamp() resolves to request.time on server commit, including offline-queued writes)
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time;
+    }
+
+    // Validate numeric type and inclusive [minVal, maxVal] bounds (rejects NaN/Infinity/strings)
+    function isNumberInRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    // ===============================================================
+    // Domain Validators (Applied on both create and update)
+    // ===============================================================
+
+    function isValidConsentStatus(data, userId) {
+      return hasOnlyAllowedFields(['uid', 'accepted', 'retentionMode', 'purpose', 'updatedAt']) &&
+             hasRequiredFields(['uid', 'accepted', 'retentionMode', 'purpose', 'updatedAt']) &&
+             data.uid is string &&
+             data.uid.size() > 0 &&
+             data.uid.size() <= 128 &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.accepted is bool &&
+             data.retentionMode is string &&
+             data.retentionMode in ['current_only', 'trail_24h'] &&
+             data.purpose is string &&
+             data.purpose.size() > 0 &&
+             data.purpose.size() <= 200 &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidLocationPoint(data, userId) {
+      return hasOnlyAllowedFields([
+               'uid', 'lat', 'lng', 'accuracyMeters', 'batteryPct',
+               'isCharging', 'speedMps', 'headingDeg', 'eventType', 'ts', 'address'
+             ]) &&
+             hasRequiredFields([
+               'uid', 'lat', 'lng', 'accuracyMeters', 'batteryPct',
+               'isCharging', 'speedMps', 'headingDeg', 'eventType', 'ts'
+             ]) &&
+             data.uid is string &&
+             data.uid.size() > 0 &&
+             data.uid.size() <= 128 &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             isNumberInRange(data.lat, -90, 90) &&
+             isNumberInRange(data.lng, -180, 180) &&
+             isNumberInRange(data.accuracyMeters, 0, 100000) &&
+             isNumberInRange(data.batteryPct, 0, 100) &&
+             data.isCharging is bool &&
+             isNumberInRange(data.speedMps, 0, 350) &&
+             isNumberInRange(data.headingDeg, 0, 360) &&
+             data.eventType is string &&
+             data.eventType in ['heartbeat', 'last_gasp_sos'] &&
+             isRecent(data.ts) &&
+             isValidOptionalString('address', 1, 250);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // No client directly reads or writes the parent user container document.
+      allow read, write: if false;
+
+      // Explicit consent state mirrored by ConsentManager.kt (.set(..., SetOptions.merge())).
+      match /consent/status {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         uidUnchanged() &&
+                         isValidConsentStatus(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid']) &&
+                         isValidConsentStatus(request.resource.data, userId);
+        allow delete: if isOwner(userId);
+      }
+
+      // Latest recovery snapshot written by LocationTrackerService.kt (.set(..., SetOptions.merge()))
+      // and read by RecoveryDataManager.kt and web/js/firestore-adapter.js.
+      // Note: Intentionally does NOT gate on exists/get of consent/status so offline/async
+      // telemetry writes succeed regardless of consent-document sync ordering.
+      // Delete uses path-based isOwner(userId) so GDPR/CCPA batch.delete succeeds even if missing.
+      match /last_location/current {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         uidUnchanged() &&
+                         isValidLocationPoint(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid']) &&
+                         isValidLocationPoint(request.resource.data, userId);
+        allow delete: if isOwner(userId);
+      }
+
+      // 24-hour location trail written by LocationTrackerService.kt (.add(payload)),
+      // exported/queried via .get() and batch-deleted by RecoveryDataManager.kt.
+      // Note: Intentionally does NOT gate on exists/get of consent/status for offline/async resilience.
+      match /trail_24h/{pointId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         pointId.size() >= 1 &&
+                         pointId.size() <= 128 &&
+                         uidUnchanged() &&
+                         isValidLocationPoint(request.resource.data, userId);
+        // Append-only trail points cannot be mutated in place; use delete for GDPR/CCPA erasure.
+        allow update: if false;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Explicit default deny for all unmatched paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

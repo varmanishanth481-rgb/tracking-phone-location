@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoTrace — Consent-First Lost Phone Recovery Command Center</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">ET</div>
+      <div>
+        <div class="brand-title">EchoTrace Recovery Command Center</div>
+        <div class="brand-sub">Consent-First Last-Location Vault &bull; Dead-Reckoning Offline Predictor &bull; Lock-Screen QR Drop-Off</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="sseStatusPill" class="live-pill">
+        <span class="live-dot"></span>
+        <span id="sseStatusText">Connecting stream...</span>
+      </span>
+      <button id="openNewDeviceBtn" class="btn btn-primary btn-sm" type="button">+ Register Device</button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div>
+        <div class="section-heading">
+          <span>Protected Devices</span>
+          <span id="deviceCountBadge" class="badge badge-demo">0</span>
+        </div>
+        <div id="deviceList" class="device-list" style="margin-top: 10px;"></div>
+      </div>
+
+      <div id="newDeviceFormPanel" class="panel hidden" style="padding: 14px;">
+        <div class="section-heading" style="margin-bottom: 10px;">
+          <span>Register Personal Device</span>
+          <button id="closeNewDeviceBtn" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <form id="newDeviceForm" class="stack-sm">
+          <div>
+            <label class="field-label" for="devNameInput">Device Nickname</label>
+            <input id="devNameInput" class="input" type="text" placeholder="e.g. Pixel 9 Pro" required maxlength="60" />
+          </div>
+          <div>
+            <label class="field-label" for="devPlatformSelect">Platform</label>
+            <select id="devPlatformSelect" class="select">
+              <option value="android">Android (Kotlin Service / Web Beacon)</option>
+              <option value="ios">iPhone / iPad (Find My + Web Beacon)</option>
+              <option value="cross-platform">Cross-Platform (Tablet / Laptop)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="devRetentionSelect">Privacy Retention Policy</label>
+            <select id="devRetentionSelect" class="select">
+              <option value="trail_24h">Short 24h Trail (Auto-Pruned, Enables Dead-Reckoning)</option>
+              <option value="current_only">Current Location Only (1 Document)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="devReturnNoteInput">Lock-Screen Return Note (Safe for Finders)</label>
+            <textarea id="devReturnNoteInput" class="textarea" rows="2" maxlength="240" placeholder="If found, please share a drop-off pin here."></textarea>
+          </div>
+          <button class="btn btn-emerald" type="submit">Create Device Vault</button>
+        </form>
+      </div>
+
+      <div class="panel" style="padding: 14px;">
+        <div class="section-heading" style="margin-bottom: 8px;">
+          <span>Field Scenario Simulator</span>
+        </div>
+        <p class="panel-sub" style="margin-bottom: 10px;">
+          Test every recovery failure mode safely on the selected device: movement trail, 4% battery SOS, signal loss, and Good Samaritan QR drop-off.
+        </p>
+        <div class="stack-sm">
+          <button class="btn btn-sm sim-action-btn" data-action="step_move" type="button">1. Simulate Movement Ping</button>
+          <button class="btn btn-sm btn-danger sim-action-btn" data-action="last_gasp_sos" type="button">2. Trigger 4% Last-Gasp Battery SOS</button>
+          <button class="btn btn-sm btn-amber sim-action-btn" data-action="go_offline" type="button">3. Drop Offline (Compute Search Cone)</button>
+          <button class="btn btn-sm btn-emerald sim-action-btn" data-action="finder_dropoff" type="button">4. Simulate Finder QR Drop-Off Pin</button>
+          <button id="resetDemoBtn" class="btn btn-sm sim-action-btn hidden" data-action="reset_demo" type="button">Reset Demo Scenario</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <div id="activeAlertBanner" class="alert-banner alert-info hidden">
+        <div id="activeAlertText"></div>
+        <div id="activeAlertMeta" class="badge badge-demo"></div>
+      </div>
+
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="mapTab" type="button">Live Map &amp; Recovery Radar</button>
+        <button class="tab-btn" data-tab="qrTab" type="button">Lock-Screen QR &amp; Finder Inbox</button>
+        <button class="tab-btn" data-tab="pairTab" type="button">Pair Phone &amp; Cloud Sync</button>
+        <button class="tab-btn" data-tab="guideTab" type="button">Find My &amp; Offline Triage</button>
+        <button class="tab-btn" data-tab="privacyTab" type="button">Privacy &amp; GDPR Vault</button>
+      </nav>
+
+      <!-- TAB 1: LIVE MAP & TELEMETRY -->
+      <section id="mapTab" class="tab-panel stack-md">
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-k">Device Status</div>
+            <div id="statStatus" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Battery &amp; Event</div>
+            <div id="statBattery" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Coordinates (WGS84)</div>
+            <div id="statCoords" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Last Check-In</div>
+            <div id="statLastSeen" class="stat-v">&mdash;</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 id="addressHeadline" class="panel-title">Reverse-Geocoded Street Address</h2>
+              <p id="addressSubline" class="panel-sub">Waiting for location beacon...</p>
+            </div>
+            <div class="row-wrap">
+              <a id="googleMapsLink" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">Google Maps</a>
+              <a id="appleMapsLink" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">Apple Maps</a>
+              <button id="copyCoordsBtn" class="btn btn-sm" type="button">Copy Coords</button>
+            </div>
+          </div>
+
+          <div class="map-shell">
+            <div id="leafletMap"></div>
+            <canvas id="radarCanvas" class="hidden"></canvas>
+            <div class="map-overlay-bar">
+              <button id="toggleMapModeBtn" class="btn btn-sm" type="button">Switch to Tactical Radar</button>
+            </div>
+          </div>
+
+          <div class="map-legend">
+            <span><span class="legend-dot" style="background: #10b981;"></span>Current / Last Location</span>
+            <span><span class="legend-dot" style="background: #38bdf8;"></span>24h Movement Breadcrumbs</span>
+            <span><span class="legend-dot" style="background: #f59e0b;"></span>Offline Dead-Reckoning Zone</span>
+            <span><span class="legend-dot" style="background: #ef4444;"></span>Last-Gasp Battery SOS</span>
+            <span><span class="legend-dot" style="background: #22c55e;"></span>Safe-Zone Geofence</span>
+            <span><span class="legend-dot" style="background: #a855f7;"></span>Good Samaritan Drop-Off Pin</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Dead-Reckoning Offline Recovery Predictor</h3>
+              <p class="panel-sub">Turns static offline gaps into a directional search zone from velocity, heading, accuracy, and elapsed time.</p>
+            </div>
+            <span id="recoveryConfidenceBadge" class="badge badge-demo">STANDBY</span>
+          </div>
+          <p id="recoverySummaryText" style="margin: 0; font-size: 0.9rem; color: var(--text-primary);"></p>
+          <div id="recoveryStatsRow" class="row-wrap" style="margin-top: 10px; font-size: 0.82rem; color: var(--text-secondary);"></div>
+          <div id="dwellHotspotsRow" class="row-wrap" style="margin-top: 8px; font-size: 0.8rem; color: #7dd3fc;"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel stack-sm">
+            <div class="panel-header" style="margin-bottom: 4px;">
+              <div>
+                <h3 class="panel-title">Bidirectional Remote Commands</h3>
+                <p class="panel-sub">Queued commands deliver automatically on the device&rsquo;s next ping or command poll.</p>
+              </div>
+            </div>
+            <div class="row-wrap">
+              <button class="btn btn-sm btn-danger cmd-send-btn" data-cmd="ring" type="button">Ring Recovery Alarm</button>
+              <button class="btn btn-sm btn-amber cmd-send-btn" data-cmd="high_freq_sos" type="button">Enable 30s SOS Mode</button>
+              <button class="btn btn-sm cmd-send-btn" data-cmd="request_checkin" type="button">Request Check-In</button>
+              <button class="btn btn-sm cmd-send-btn" data-cmd="normal_mode" type="button">Restore Balanced Mode</button>
+            </div>
+            <div class="row-wrap">
+              <input id="cmdLockMsgInput" class="input" type="text" maxlength="180" placeholder="Push message to device beacon..." style="flex: 1;" />
+              <button id="sendLockMsgBtn" class="btn btn-primary btn-sm" type="button">Send Message</button>
+            </div>
+            <div id="commandQueueList" class="feed-list" style="max-height: 180px;"></div>
+          </div>
+
+          <div class="panel stack-sm">
+            <div class="panel-header" style="margin-bottom: 4px;">
+              <div>
+                <h3 class="panel-title">Safe-Zone Geofences &amp; Anomaly Feed</h3>
+                <p class="panel-sub">Alerts trigger immediately if your phone leaves a Safe Zone or jumps implausibly.</p>
+              </div>
+            </div>
+            <form id="geofenceForm" class="row-wrap">
+              <input id="gfNameInput" class="input" type="text" placeholder="Zone name (e.g. Home)" required style="flex: 1; min-width: 120px;" />
+              <input id="gfRadiusInput" class="input" type="number" min="25" max="50000" value="300" style="width: 100px;" />
+              <button class="btn btn-emerald btn-sm" type="submit">Add Zone Here</button>
+            </form>
+            <div id="geofenceList" class="feed-list" style="max-height: 110px;"></div>
+            <div id="anomalyFeedList" class="feed-list" style="max-height: 130px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: LOCK-SCREEN QR & GOOD SAMARITAN INBOX -->
+      <section id="qrTab" class="tab-panel hidden stack-md">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Lock-Screen QR "Good Samaritan" Card</h2>
+                <p class="panel-sub">Even if your phone has no SIM, dead GPS, or is locked, a finder can scan this card to notify you without seeing any private data.</p>
+              </div>
+            </div>
+
+            <div class="stack-sm" style="margin-bottom: 14px;">
+              <div>
+                <label class="field-label" for="qrHostInput">Base URL for QR Link (use LAN IP for real phones)</label>
+                <div class="row-wrap">
+                  <input id="qrHostInput" class="input" type="text" style="flex: 1;" />
+                  <button id="applyQrHostBtn" class="btn btn-sm" type="button">Update QR</button>
+                </div>
+                <div id="lanHintsRow" class="row-wrap" style="margin-top: 6px; font-size: 0.76rem; color: var(--text-secondary);"></div>
+              </div>
+              <div>
+                <label class="field-label" for="returnNoteEditor">Custom Lock-Screen Return Instructions</label>
+                <div class="row-wrap">
+                  <input id="returnNoteEditor" class="input" type="text" maxlength="240" style="flex: 1;" />
+                  <button id="saveReturnNoteBtn" class="btn btn-primary btn-sm" type="button">Save Note</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="lockscreen-card">
+              <div class="badge badge-demo" style="margin-bottom: 6px;">LOST DEVICE RETURN CARD</div>
+              <div id="qrDeviceTitle" style="font-weight: 700; font-size: 1.05rem;">Device</div>
+              <p id="qrReturnNotePreview" style="font-size: 0.8rem; color: #cbd5e1; margin: 6px 0;"></p>
+              <div id="finderQrContainer" class="qr-frame"></div>
+              <div style="font-size: 0.75rem; color: #94a3b8; word-break: break-all;">
+                <a id="finderPortalAnchor" href="#" target="_blank" rel="noopener noreferrer">Open Finder Portal</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel stack-md">
+            <div>
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Finder Drop-Off Inbox</h2>
+                  <p class="panel-sub">Real-time notifications from anyone who scanned your lock-screen recovery card.</p>
+                </div>
+                <span id="finderCountBadge" class="badge badge-emerald">0 reports</span>
+              </div>
+              <div id="finderReportsList" class="feed-list"></div>
+            </div>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="panel-header" style="margin-bottom: 0;">
+                <div>
+                  <h3 class="panel-title">Emergency Responder Share Links</h3>
+                  <p class="panel-sub">Create a scoped, expiring, optionally PIN-protected live watch URL (<code>/watch/:token</code>) for a trusted contact.</p>
+                </div>
+              </div>
+              <form id="createShareForm" class="row-wrap">
+                <input id="shareLabelInput" class="input" type="text" placeholder="Trusted contact (e.g. Partner)" required style="flex: 1; min-width: 120px;" />
+                <input id="shareTtlInput" class="input" type="number" min="1" max="168" value="24" style="width: 75px;" title="Hours until expiry" />
+                <input id="sharePinInput" class="input" type="password" placeholder="Optional PIN (4+ chars)" style="width: 140px;" />
+                <button class="btn btn-primary btn-sm" type="submit">Create Share</button>
+              </form>
+              <div id="emergencySharesList" class="feed-list" style="max-height: 150px;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PAIR PHONE & CLOUD SYNC -->
+      <section id="pairTab" class="tab-panel hidden stack-md">
+        <div class="grid-2">
+          <div class="panel stack-sm">
+            <div class="panel-header" style="margin-bottom: 4px;">
+              <div>
+                <h2 class="panel-title">Option A: Cross-Platform Mobile Web Beacon</h2>
+                <p class="panel-sub">Works on Android, iOS Safari, or any laptop browser &mdash; explicit consent required.</p>
+              </div>
+            </div>
+            <div id="beaconQrContainer" class="qr-frame" style="width: 175px; height: 175px;"></div>
+            <div>
+              <label class="field-label">Direct Pairing Link</label>
+              <div class="row-wrap">
+                <input id="beaconLinkInput" class="input" type="text" readonly style="flex: 1; font-size: 0.78rem;" />
+                <button id="copyBeaconLinkBtn" class="btn btn-sm" type="button">Copy</button>
+                <a id="openBeaconLink" class="btn btn-primary btn-sm" href="#" target="_blank" rel="noopener noreferrer">Open Beacon</a>
+              </div>
+            </div>
+            <p class="panel-sub">
+              Tip: If pairing a physical phone on Wi-Fi, start the server with <code>HOST=0.0.0.0 npm start</code> and select your LAN IP in the QR host selector.
+            </p>
+          </div>
+
+          <div class="panel stack-sm">
+            <div class="panel-header" style="margin-bottom: 4px;">
+              <div>
+                <h2 class="panel-title">Option B: Live Firebase Firestore REST Reader</h2>
+                <p class="panel-sub">Directly fetch <code>users/{uid}/last_location/current</code> written by <code>LocationTrackerService.kt</code>, reverse-geocode it, and plot it on the map.</p>
+              </div>
+            </div>
+            <form id="firestoreSyncForm" class="stack-sm">
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="fsProjectId">Firebase Project ID</label>
+                  <input id="fsProjectId" class="input" type="text" placeholder="my-recovery-project" required />
+                </div>
+                <div>
+                  <label class="field-label" for="fsUid">Firebase Auth UID</label>
+                  <input id="fsUid" class="input" type="text" placeholder="user_uid_123" required />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="fsApiKey">Web API Key (optional)</label>
+                  <input id="fsApiKey" class="input" type="text" placeholder="AIza..." />
+                </div>
+                <div>
+                  <label class="field-label" for="fsIdToken">Bearer ID Token (required by rules)</label>
+                  <input id="fsIdToken" class="input" type="password" placeholder="eyJ..." />
+                </div>
+              </div>
+              <div class="row-wrap">
+                <button class="btn btn-primary btn-sm" type="submit">Fetch &amp; Plot from Firestore</button>
+                <span id="fsStatusLabel" class="panel-sub"></span>
+              </div>
+            </form>
+            <pre id="fsCurlPreview" class="code-block" style="margin: 0;"></pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Option C: Production Android Kotlin Service &amp; Security Rules</h2>
+              <p class="panel-sub">Complete source files included in <code>android/</code> and <code>firebase/firestore.rules</code>: foreground notification, balanced 5-min GPS, <code>BatteryGuardReceiver</code> SOS, and consent enforcement.</p>
+            </div>
+          </div>
+          <pre class="code-block">// Included in android/src/main/java/com/echotrace/tracker/LocationTrackerService.kt
+// 1. Verifies ConsentManager.hasExplicitConsent() before starting updates.
+// 2. Runs startForeground(...) with visible non-dismissible recovery notification + Stop button.
+// 3. Uses Priority.PRIORITY_BALANCED_POWER_ACCURACY every 5 minutes (5 * 60_000L).
+// 4. Reverse-geocodes coordinates via Android Geocoder + tags BatteryManager %.
+// 5. Writes users/{uid}/last_location/current via SetOptions.merge() AND optional webhook POST.</pre>
+        </div>
+      </section>
+
+      <!-- TAB 4: BUILT-IN FIND MY & OFFLINE TRIAGE -->
+      <section id="guideTab" class="tab-panel hidden stack-md">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">1. Built-In &ldquo;Find My&rdquo; Services &amp; Manufacturer Tools</h2>
+              <p class="panel-sub">Fast emergency reference covering Android, Apple iOS, Google Timeline, Samsung, and Huawei.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>Service</th>
+                  <th>How to Access</th>
+                  <th>Capabilities</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Android</strong></td>
+                  <td>Find My Device (Google)</td>
+                  <td><a href="https://myaccount.google.com/intro/find-your-phone" target="_blank" rel="noopener noreferrer">myaccount.google.com/intro/find-your-phone</a></td>
+                  <td>Last known GPS/Wi-Fi/cell location, address, timestamp, Ring, Lock, Erase.</td>
+                </tr>
+                <tr>
+                  <td><strong>iOS</strong></td>
+                  <td>Find My (Apple)</td>
+                  <td><a href="https://www.icloud.com/find" target="_blank" rel="noopener noreferrer">icloud.com/find</a> or Find My app</td>
+                  <td>Map location (updates on reconnect), Play Sound, Mark as Lost, Erase.</td>
+                </tr>
+                <tr>
+                  <td><strong>Cross-Platform</strong></td>
+                  <td>Google Maps Timeline</td>
+                  <td><a href="https://www.google.com/maps/timeline" target="_blank" rel="noopener noreferrer">google.com/maps/timeline</a></td>
+                  <td>Daily route history (date, time, address) if Location History was enabled.</td>
+                </tr>
+                <tr>
+                  <td><strong>Samsung</strong></td>
+                  <td>Find My Mobile / SmartThings Find</td>
+                  <td><a href="https://findmymobile.samsung.com" target="_blank" rel="noopener noreferrer">findmymobile.samsung.com</a></td>
+                  <td>Remote unlock, ring, backup, offline finding via Galaxy network.</td>
+                </tr>
+                <tr>
+                  <td><strong>Huawei</strong></td>
+                  <td>Phone Manager &rarr; Find My Phone</td>
+                  <td>Huawei Cloud portal</td>
+                  <td>Locate, ring, lock, and remote wipe for Huawei ID devices.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">2. Android Find My Device &mdash; Step-by-Step Readiness</h2>
+                <p class="panel-sub">Interactive pre-loss setup checklist saved locally in your browser.</p>
+              </div>
+              <span id="checklistProgressBadge" class="badge badge-emerald">0 / 6 ready</span>
+            </div>
+            <div id="readinessChecklist" class="stack-sm"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">3. Offline &amp; Dead-Battery Emergency Playbook</h2>
+                <p class="panel-sub">What to do immediately when the phone goes dark.</p>
+              </div>
+            </div>
+            <ol style="margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; font-size: 0.88rem;">
+              <li><strong>Check the Dead-Reckoning Zone &amp; Last-Gasp SOS</strong> in the Live Map tab to see your phone&rsquo;s last street address, battery %, and movement direction before power loss.</li>
+              <li><strong>Trigger Remote Lock / Mark as Lost</strong> in Google Find My Device or Apple iCloud Find so a lock screen message stays queued until reconnect.</li>
+              <li><strong>Monitor your Finder Drop-Off Inbox</strong> in case a Good Samaritan scans your Lock-Screen QR card while the phone is locked or offline.</li>
+              <li><strong>Check Google Maps Timeline</strong> for recent transit stops before the gap.</li>
+              <li><strong>Contact Carrier &amp; Record IMEI</strong> if theft is suspected; never confront an unverified location alone without local authorities.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PRIVACY & GDPR/CCPA VAULT -->
+      <section id="privacyTab" class="tab-panel hidden stack-md">
+        <div class="grid-2">
+          <div class="panel stack-md">
+            <div class="panel-header" style="margin-bottom: 0;">
+              <div>
+                <h2 class="panel-title">Consent Ledger &amp; Retention Policy</h2>
+                <p class="panel-sub">Explicit user consent is mandatory before any location beacon is accepted.</p>
+              </div>
+              <span id="consentStatusBadge" class="badge badge-demo">&mdash;</span>
+            </div>
+
+            <div class="stat-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+              <div class="stat-box">
+                <div class="stat-k">Consent Timestamp</div>
+                <div id="privacyConsentTs" class="stat-v" style="font-size: 0.86rem;">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Update Interval</div>
+                <div id="privacyInterval" class="stat-v" style="font-size: 0.86rem;">&mdash;</div>
+              </div>
+            </div>
+
+            <div class="row-wrap">
+              <button id="grantConsentBtn" class="btn btn-emerald btn-sm" type="button">Grant / Re-affirm Consent</button>
+              <button id="revokeConsentBtn" class="btn btn-amber btn-sm" type="button">Revoke Consent</button>
+            </div>
+
+            <div>
+              <label class="field-label" for="retentionSelect">Retention Policy (GDPR Data Minimization)</label>
+              <div class="row-wrap">
+                <select id="retentionSelect" class="select" style="flex: 1;">
+                  <option value="trail_24h">Short 24h Trail (Auto-Prune &gt; 24h)</option>
+                  <option value="current_only">Current Point Only (Keep Strictly 1 Location)</option>
+                </select>
+                <button id="saveRetentionBtn" class="btn btn-sm" type="button">Apply Policy</button>
+              </div>
+            </div>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="row-wrap">
+                <button id="exportDataBtn" class="btn btn-primary btn-sm" type="button">Export GDPR JSON</button>
+                <button id="exportGeoJsonBtn" class="btn btn-sm" type="button">Export GeoJSON</button>
+                <button id="exportGpxBtn" class="btn btn-sm" type="button">Export GPX Route</button>
+                <button id="exportCsvBtn" class="btn btn-sm" type="button">Export CSV</button>
+              </div>
+              <div class="row-wrap">
+                <button id="rotateTokenBtn" class="btn btn-sm" type="button">Rotate Beacon Token</button>
+                <button id="rotateFinderBtn" class="btn btn-sm" type="button">Rotate Finder QR Code</button>
+                <button id="rekeyVaultBtn" class="btn btn-amber btn-sm" type="button">Re-Key AES-256 Vault</button>
+                <button id="eraseTrailBtn" class="btn btn-danger btn-sm" type="button">Erase Location History</button>
+                <button id="deleteDeviceBtn" class="btn btn-danger btn-sm" type="button">Delete Device Vault</button>
+              </div>
+            </div>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="section-heading"><span>Outbound Signed Alert Webhook (HTTPS) &amp; Outbox</span></div>
+              <div class="grid-2">
+                <input id="webhookUrlInput" class="input" type="url" placeholder="https://alerts.example.com/hook" />
+                <input id="webhookSecretInput" class="input" type="password" placeholder="Optional HMAC signing secret" />
+              </div>
+              <div class="row-wrap">
+                <button id="saveWebhookBtn" class="btn btn-sm btn-primary" type="button">Save Webhook</button>
+                <button id="testWebhookBtn" class="btn btn-sm" type="button">Send Test Webhook</button>
+              </div>
+              <div id="webhookDeliveriesList" class="feed-list" style="max-height: 110px;"></div>
+            </div>
+          </div>
+
+          <div class="stack-md">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Tamper-Evident Audit Hash Chain</h2>
+                  <p class="panel-sub">Every privacy/security event is SHA-256 hash-chained inside the AES-256-GCM encrypted SQLite WAL vault.</p>
+                </div>
+                <button id="verifyAuditBtn" class="btn btn-emerald btn-sm" type="button">Verify Chain</button>
+              </div>
+              <div id="auditVerifyStatus" class="panel-sub" style="margin-bottom: 10px;">Click "Verify Chain" to check SHA-256 continuity.</div>
+              <div id="auditLogList" class="feed-list"></div>
+            </div>
+
+            <div class="panel stack-sm">
+              <div class="panel-header" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="panel-title">SQLite WAL Vault &amp; Engine Metrics</h2>
+                  <p class="panel-sub">Real-time database telemetry, geocode cache hits, and online atomic snapshots.</p>
+                </div>
+                <div class="row-wrap">
+                  <button id="refreshMetricsBtn" class="btn btn-sm" type="button">Refresh</button>
+                  <button id="backupDbBtn" class="btn btn-primary btn-sm" type="button">Snapshot SQLite Backup</button>
+                </div>
+              </div>
+              <div id="engineMetricsText" class="panel-sub">Loading engine telemetry...</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toastBanner" class="toast hidden"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/js/dashboard.js"></script>
+</body>
+</html>

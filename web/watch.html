@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Emergency Responder Watch — EchoTrace</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">ET</div>
+      <div>
+        <div class="brand-title">Emergency Responder Live Watch</div>
+        <div class="brand-sub">Scoped Single-Device Read-Only Recovery Stream</div>
+      </div>
+    </div>
+    <span id="watchStatusBadge" class="badge badge-demo">LOADING</span>
+  </header>
+
+  <main class="mobile-container" style="max-width: 780px;">
+    <section id="watchLoadingCard" class="panel">Loading recovery share...</section>
+
+    <section id="watchPinCard" class="panel stack-sm hidden">
+      <h2 class="panel-title">Responder PIN Required</h2>
+      <p id="watchPinMeta" class="panel-sub"></p>
+      <form id="watchPinForm" class="row-wrap">
+        <input id="watchPinInput" class="input" type="password" placeholder="Enter PIN" required style="flex: 1;" />
+        <button class="btn btn-primary" type="submit">Unlock Live Watch</button>
+      </form>
+      <div id="watchPinError" class="alert-banner alert-sos hidden"></div>
+    </section>
+
+    <section id="watchContent" class="stack-md hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 id="watchDeviceTitle" class="panel-title">Device</h2>
+            <p id="watchShareMeta" class="panel-sub"></p>
+          </div>
+          <div class="row-wrap">
+            <a id="watchGoogleLink" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">Google Maps</a>
+            <a id="watchAppleLink" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">Apple Maps</a>
+          </div>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-k">Status</div>
+            <div id="watchStatusVal" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Battery</div>
+            <div id="watchBatteryVal" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Coordinates</div>
+            <div id="watchCoordsVal" class="stat-v">&mdash;</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">Last Check-In</div>
+            <div id="watchTimeVal" class="stat-v">&mdash;</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3 class="panel-title">Latest Address &amp; Recovery Guidance</h3>
+        <p id="watchAddressText" style="margin: 8px 0 4px; font-weight: 600;"></p>
+        <p id="watchZoneText" class="panel-sub"></p>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <h3 class="panel-title">Dwell Hotspots (Stop Anchors)</h3>
+          <div id="watchHotspotsList" class="feed-list" style="margin-top: 10px;"></div>
+        </div>
+        <div class="panel">
+          <h3 class="panel-title">Good Samaritan Finder Pins</h3>
+          <div id="watchFinderList" class="feed-list" style="margin-top: 10px;"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/watch.js"></script>
+</body>
+</html>
