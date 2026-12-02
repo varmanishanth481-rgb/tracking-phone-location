@@ -1,0 +1,17 @@
+# Runtime SQLite WAL vault, encryption master key, and backups
+data/
+
+# Environment variables & local secrets
+.env
+.env.*
+
+# Node dependencies & logs
+node_modules/
+npm-debug.log*
+
+# Firebase client credentials (optional Android/Web configs)
+android/app/google-services.json
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
