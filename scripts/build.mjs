@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripWrappingQuotes, validateGoogleClientId } from '../web/js/api-client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -348,13 +349,24 @@ export async function buildFrontend({
   const resolvedOut = path.resolve(outDir);
   const cleanBasePath = normalizeBasePath(basePath);
   const cleanApiBase = normalizeApiBase(apiBase);
-  const cleanGoogleClientId = String(googleClientId || '').trim();
+  let cleanGoogleClientId = '';
+  const rawGoogleClientId = stripWrappingQuotes(googleClientId);
+  if (rawGoogleClientId) {
+    const check = validateGoogleClientId(rawGoogleClientId);
+    if (!check.valid) {
+      throw new Error(`Invalid ECHOTRACE_GOOGLE_CLIENT_ID / GOOGLE_CLIENT_ID: ${check.error}`);
+    }
+    cleanGoogleClientId = check.clientId;
+  }
+  const cleanFirebaseProject = stripWrappingQuotes(firebaseConfig?.projectId);
+  const cleanFirebaseApiKey = stripWrappingQuotes(firebaseConfig?.apiKey);
+  const cleanFirebaseAuthDomain = stripWrappingQuotes(firebaseConfig?.authDomain);
   const cleanFirebaseConfig =
-    firebaseConfig && typeof firebaseConfig === 'object' && firebaseConfig.projectId
+    firebaseConfig && typeof firebaseConfig === 'object' && cleanFirebaseProject
       ? {
-          projectId: String(firebaseConfig.projectId).trim(),
-          apiKey: String(firebaseConfig.apiKey || '').trim() || undefined,
-          authDomain: String(firebaseConfig.authDomain || `${String(firebaseConfig.projectId).trim()}.firebaseapp.com`).trim()
+          projectId: cleanFirebaseProject,
+          apiKey: cleanFirebaseApiKey || undefined,
+          authDomain: cleanFirebaseAuthDomain || `${cleanFirebaseProject}.firebaseapp.com`
         }
       : null;
 

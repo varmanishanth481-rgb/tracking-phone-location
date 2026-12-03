@@ -79,13 +79,92 @@ export function setRemoteSessionToken(token) {
   }
 }
 
+const GOOGLE_CLIENT_ID_PLACEHOLDER_PATTERNS = [
+  /^your[-_]/i,
+  /^replace-with-/i,
+  /^changeme$/i,
+  /^change[-_]me$/i,
+  /^<.+>$/,
+  /^123456(?:789)?-abc\.apps\.googleusercontent\.com$/i
+];
+const GOOGLE_WEB_CLIENT_ID_RX = /^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/;
+
+export function stripWrappingQuotes(raw) {
+  let trimmed = String(raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function validateGoogleClientId(raw) {
+  const rawTrimmed = stripWrappingQuotes(raw);
+  if (!rawTrimmed) {
+    return { valid: false, clientId: '', error: 'Enter a Google OAuth Web Client ID.' };
+  }
+  const candidate = rawTrimmed.includes(',')
+    ? stripWrappingQuotes(rawTrimmed.split(',').map((s) => s.trim()).find(Boolean) || '')
+    : rawTrimmed;
+  if (!candidate) {
+    return { valid: false, clientId: '', error: 'Enter a valid Google OAuth Web Client ID.' };
+  }
+  if (/^AIza/i.test(candidate)) {
+    return {
+      valid: false,
+      clientId: '',
+      error: 'That looks like a Firebase Web API Key (AIza...), not an OAuth Web Client ID (*.apps.googleusercontent.com).'
+    };
+  }
+  if (/^GOCSPX-/i.test(candidate)) {
+    return {
+      valid: false,
+      clientId: '',
+      error: 'That looks like an OAuth Client Secret (GOCSPX-...), not a Google OAuth Web Client ID.'
+    };
+  }
+  if (GOOGLE_CLIENT_ID_PLACEHOLDER_PATTERNS.some((rx) => rx.test(candidate))) {
+    return {
+      valid: false,
+      clientId: '',
+      error: 'Replace the example placeholder with your real Google Cloud OAuth Web Client ID.'
+    };
+  }
+  if (!GOOGLE_WEB_CLIENT_ID_RX.test(candidate)) {
+    return {
+      valid: false,
+      clientId: '',
+      error:
+        'Invalid Google OAuth Web Client ID. Copy the Web application Client ID ending in .apps.googleusercontent.com from Google Cloud Console -> Credentials.'
+    };
+  }
+  return { valid: true, clientId: candidate, error: null };
+}
+
 export function getBuildGoogleClientId() {
   try {
     const meta = document.querySelector('meta[name="echotrace-google-client-id"]');
-    return String(meta?.getAttribute('content') || '').trim();
+    const raw = String(meta?.getAttribute('content') || '').trim();
+    if (!raw) return '';
+    const check = validateGoogleClientId(raw);
+    return check.valid ? check.clientId : '';
   } catch {
     return '';
   }
+}
+
+export function getStoredGoogleClientIdRaw() {
+  try {
+    return String(safeLocalStorage.getItem(GOOGLE_CLIENT_ID_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function hasSavedGoogleClientIdOverride() {
+  return Boolean(getStoredGoogleClientIdRaw());
 }
 
 export function getGoogleClientId() {
@@ -94,28 +173,44 @@ export function getGoogleClientId() {
     const params = new URLSearchParams(search);
     const paramId = params.get('google_client_id');
     if (paramId !== null) {
-      const cleaned = paramId.trim();
-      if (cleaned) {
-        safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, cleaned);
-      } else {
+      const cleaned = stripWrappingQuotes(paramId);
+      if (!cleaned) {
         safeLocalStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
+        return getBuildGoogleClientId();
       }
-      return cleaned;
+      const check = validateGoogleClientId(cleaned);
+      if (check.valid) {
+        safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, check.clientId);
+        return check.clientId;
+      }
+      return '';
     }
   } catch {
     // Ignore URL / storage errors.
   }
-  return String(safeLocalStorage.getItem(GOOGLE_CLIENT_ID_STORAGE_KEY) || '').trim() || getBuildGoogleClientId();
+  const storedRaw = getStoredGoogleClientIdRaw();
+  if (storedRaw) {
+    const check = validateGoogleClientId(storedRaw);
+    if (check.valid) {
+      return check.clientId;
+    }
+    return '';
+  }
+  return getBuildGoogleClientId();
 }
 
 export function setGoogleClientId(clientId) {
-  const cleaned = String(clientId || '').trim();
-  if (cleaned) {
-    safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, cleaned);
-  } else {
+  const cleaned = stripWrappingQuotes(clientId);
+  if (!cleaned) {
     safeLocalStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
+    return '';
   }
-  return cleaned;
+  const check = validateGoogleClientId(cleaned);
+  if (!check.valid) {
+    throw new Error(check.error);
+  }
+  safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, check.clientId);
+  return check.clientId;
 }
 
 export function getBuildFirebaseAuthConfig() {

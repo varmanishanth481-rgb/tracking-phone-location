@@ -9,14 +9,27 @@ const PLACEHOLDER_SECRET_PATTERNS = [
   /^your[-_]/i,
   /^changeme$/i,
   /^change[-_]me$/i,
-  /^<.+>$/
+  /^<.+>$/,
+  /^123456(?:789)?-abc\.apps\.googleusercontent\.com$/i
 ];
+const GOOGLE_WEB_CLIENT_ID_RX = /^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/;
+
+function stripWrappingQuotes(value) {
+  let trimmed = String(value || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 
 /**
  * Returns true if a secret value is empty or looks like an unedited template placeholder.
  */
 export function isPlaceholderSecret(value) {
-  const trimmed = String(value || '').trim();
+  const trimmed = stripWrappingQuotes(value);
   if (!trimmed) return false;
   return PLACEHOLDER_SECRET_PATTERNS.some((rx) => rx.test(trimmed));
 }
@@ -25,13 +38,27 @@ export function isPlaceholderSecret(value) {
  * Rejects unedited placeholder secrets so sample template strings cannot be used as keys.
  */
 export function assertNonPlaceholderSecret(envName, value) {
-  const trimmed = String(value || '').trim();
+  const trimmed = stripWrappingQuotes(value);
   if (trimmed && isPlaceholderSecret(trimmed)) {
     throw new Error(
       `Invalid ${envName}: placeholder value detected. Run "npm run vault:key" or set a strong random secret in your environment.`
     );
   }
   return trimmed;
+}
+
+/**
+ * Validates each configured Google OAuth 2.0 Web Client ID so malformed values or API keys fail fast.
+ */
+export function assertValidGoogleClientId(value) {
+  const cleaned = assertNonPlaceholderSecret('GOOGLE_CLIENT_ID', value);
+  if (!cleaned) return '';
+  if (!GOOGLE_WEB_CLIENT_ID_RX.test(cleaned)) {
+    throw new Error(
+      'Invalid GOOGLE_CLIENT_ID: expected a Google OAuth 2.0 Web Client ID ending in .apps.googleusercontent.com.'
+    );
+  }
+  return cleaned;
 }
 
 /**
@@ -67,7 +94,7 @@ export function loadConfig(env = process.env) {
   const sessionSecret = assertNonPlaceholderSecret('SESSION_SECRET', env.SESSION_SECRET);
   const googleClientIds = String(env.GOOGLE_CLIENT_ID || '')
     .split(',')
-    .map((s) => assertNonPlaceholderSecret('GOOGLE_CLIENT_ID', s))
+    .map((s) => assertValidGoogleClientId(s))
     .filter(Boolean);
   const firebaseProjectId = assertNonPlaceholderSecret('FIREBASE_PROJECT_ID', env.FIREBASE_PROJECT_ID);
   const firebaseApiKey = assertNonPlaceholderSecret('FIREBASE_API_KEY', env.FIREBASE_API_KEY);

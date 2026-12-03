@@ -4,15 +4,19 @@ import {
   buildWsUrl,
   getApiBase,
   getAppBasePath,
+  getBuildGoogleClientId,
   getDefaultQrBaseUrl,
   getFirebaseAuthConfig,
   getGoogleClientId,
   getRemoteSessionToken,
+  getStoredGoogleClientIdRaw,
+  hasSavedGoogleClientIdOverride,
   isNonJsonStaticResponse,
   isStaticHostingMode,
   setApiBase,
   setGoogleClientId,
-  setRemoteSessionToken
+  setRemoteSessionToken,
+  validateGoogleClientId
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
 import { loadAppSettings } from './app-settings.js';
@@ -2058,7 +2062,11 @@ function closeEventStream() {
 }
 
 function getActiveGoogleClientId() {
-  return String(authState.authProviders?.googleClientId || getGoogleClientId() || '').trim();
+  if (!staticBackend && authState.authProviders?.googleClientId) {
+    const check = validateGoogleClientId(authState.authProviders.googleClientId);
+    if (check.valid) return check.clientId;
+  }
+  return getGoogleClientId();
 }
 
 function getActiveFirebaseAuthConfig() {
@@ -2188,25 +2196,79 @@ async function signInWithFirebaseGooglePopup(fbCfg) {
   await submitGoogleAuthPayload({ idToken });
 }
 
-function updateGoogleSetupDrawerVisibility({ open = null } = {}) {
+function updateGoogleSetupDrawerVisibility({ open = null, preserveInput = false } = {}) {
   const box = el('authGoogleSetupBox');
-  if (!box) return;
-  if (open === true) box.classList.remove('hidden');
-  else if (open === false) box.classList.add('hidden');
+  if (box) {
+    if (open === true) box.classList.remove('hidden');
+    else if (open === false) box.classList.add('hidden');
+  }
 
   const isStatic = Boolean(staticBackend);
   const hintEl = el('authGoogleSetupHint');
+  const originHintEl = el('authGoogleOriginHint');
   const previewForm = el('authGooglePreviewForm');
   const clientInput = el('authGoogleClientIdInput');
-  if (clientInput && !clientInput.value) {
-    clientInput.value = getActiveGoogleClientId();
+  const clearBtn = el('authClearGoogleClientBtn');
+  const toggleBtn = el('authToggleGoogleSetupBtn');
+  const activeClientId = getActiveGoogleClientId();
+  const hasBrowserOverride = hasSavedGoogleClientIdOverride();
+
+  if (clientInput && !preserveInput) {
+    clientInput.value = activeClientId;
+  }
+  clearBtn?.classList.toggle('hidden', !hasBrowserOverride);
+  if (toggleBtn) {
+    if (hasBrowserOverride) {
+      toggleBtn.textContent = 'Change / clear saved Google Client ID';
+    } else if (activeClientId) {
+      toggleBtn.textContent = 'Google Sign-In setup / fix 401 invalid_client';
+    } else {
+      toggleBtn.textContent = 'Configure Google OAuth Client ID';
+    }
   }
   if (hintEl) {
     hintEl.textContent = isStatic
-      ? 'Enter your Google OAuth Web Client ID to use live Google Sign-In on GitHub Pages, or sign in instantly with a Local Google Preview profile.'
-      : 'To verify real Google ID tokens on your Node server, configure GOOGLE_CLIENT_ID (or FIREBASE_PROJECT_ID) in .env and allow this origin in Google Cloud Console.';
+      ? 'Use a Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) — or set ECHOTRACE_GOOGLE_CLIENT_ID as a GitHub Actions Repository Variable — or use the Local Google Preview profile below.'
+      : 'Use an active Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) and set GOOGLE_CLIENT_ID (or FIREBASE_PROJECT_ID) in your server .env.';
+  }
+  if (originHintEl && typeof window !== 'undefined' && window.location?.origin) {
+    originHintEl.textContent = `Current origin: ${window.location.origin} — Error 401: invalid_client means Google rejected the Client ID (deleted/wrong project, API key/Android ID instead of Web Client ID, or missing Authorized JavaScript origin).`;
   }
   previewForm?.classList.toggle('hidden', !isStatic);
+}
+
+function rescueInvalidStoredGoogleConfig() {
+  try {
+    const search = typeof window !== 'undefined' && window.location ? window.location.search : '';
+    const paramId = new URLSearchParams(search).get('google_client_id');
+    if (paramId && paramId.trim()) {
+      const paramCheck = validateGoogleClientId(paramId);
+      if (!paramCheck.valid) {
+        updateGoogleSetupDrawerVisibility({ open: true, preserveInput: true });
+        if (el('authGoogleClientIdInput')) {
+          el('authGoogleClientIdInput').value = paramId.trim();
+        }
+        showAuthError(`Invalid ?google_client_id parameter: ${paramCheck.error}`);
+        return true;
+      }
+    }
+  } catch {
+    // Ignore URL parsing errors.
+  }
+
+  const storedRaw = getStoredGoogleClientIdRaw();
+  if (!storedRaw) return false;
+  const check = validateGoogleClientId(storedRaw);
+  if (!check.valid) {
+    setGoogleClientId('');
+    updateGoogleSetupDrawerVisibility({ open: true, preserveInput: true });
+    if (el('authGoogleClientIdInput')) {
+      el('authGoogleClientIdInput').value = storedRaw;
+    }
+    showAuthError(`Cleared invalid saved Google Client ID (${check.error})`);
+    return true;
+  }
+  return false;
 }
 
 async function renderGoogleAuthControls() {
@@ -2396,6 +2458,7 @@ function showAuthGate({ mode = 'login', allowCancelLocal = false, message = '' }
   updateGoogleSetupDrawerVisibility({ open: false });
 
   setAuthTab(mode);
+  rescueInvalidStoredGoogleConfig();
   if (message) {
     showAuthError(message);
   }
@@ -2759,20 +2822,47 @@ el('authGoogleBtn')?.addEventListener('click', async () => {
   updateGoogleSetupDrawerVisibility({ open: el('authGoogleSetupBox')?.classList.contains('hidden') });
 });
 
+el('authToggleGoogleSetupBtn')?.addEventListener('click', () => {
+  const box = el('authGoogleSetupBox');
+  const willOpen = box ? box.classList.contains('hidden') : true;
+  updateGoogleSetupDrawerVisibility({ open: willOpen });
+  if (willOpen) {
+    el('authGoogleClientIdInput')?.focus();
+  }
+});
+
 el('authSaveGoogleClientBtn')?.addEventListener('click', async () => {
   clearAuthError();
-  const val = el('authGoogleClientIdInput')?.value.trim() || '';
-  if (!val) {
-    showAuthError('Enter a Google OAuth Web Client ID.');
+  const val = el('authGoogleClientIdInput')?.value || '';
+  const check = validateGoogleClientId(val);
+  if (!check.valid) {
+    showAuthError(check.error);
+    el('authGoogleClientIdInput')?.focus();
     return;
   }
-  setGoogleClientId(val);
+  setGoogleClientId(check.clientId);
+  if (el('authGoogleClientIdInput')) {
+    el('authGoogleClientIdInput').value = check.clientId;
+  }
   await renderGoogleAuthControls();
+  updateGoogleSetupDrawerVisibility({ open: false });
   if (!staticBackend && !authState.authProviders?.googleClientId) {
     showToast('Saved browser Client ID. Ensure GOOGLE_CLIENT_ID is also set in your server .env.');
   } else {
     showToast('Google OAuth Client ID saved. Click the Google button to sign in.');
   }
+});
+
+el('authClearGoogleClientBtn')?.addEventListener('click', async () => {
+  clearAuthError();
+  setGoogleClientId('');
+  googleInitializedClientId = '';
+  if (el('authGoogleClientIdInput')) {
+    el('authGoogleClientIdInput').value = getActiveGoogleClientId();
+  }
+  await renderGoogleAuthControls();
+  updateGoogleSetupDrawerVisibility({ open: true });
+  showToast('Cleared saved browser Google OAuth Client ID.');
 });
 
 el('authGooglePreviewForm')?.addEventListener('submit', async (e) => {
@@ -3159,7 +3249,7 @@ el('signOutBtn').addEventListener('click', async () => {
     ...me,
     authProviders: {
       ...(me.authProviders || {}),
-      googleClientId: me.authProviders?.googleClientId || getGoogleClientId() || null
+      googleClientId: staticBackend ? (getBuildGoogleClientId() || null) : (me.authProviders?.googleClientId || null)
     }
   };
   if (!me.authenticated) {
@@ -3215,7 +3305,7 @@ async function activateStaticMode() {
     ...me,
     authProviders: {
       ...(me.authProviders || {}),
-      googleClientId: getGoogleClientId() || null
+      googleClientId: getBuildGoogleClientId() || null
     }
   };
   window.addEventListener('storage', async (evt) => {
@@ -3311,6 +3401,7 @@ initSettingsModal({
   onToast: (msg) => showToast(msg),
   onStorageReset: async (summary) => {
     renderChecklist();
+    googleInitializedClientId = '';
     if (summary.clearedVaultData && staticBackend) {
       try {
         clearWorkspaceState();
@@ -3319,7 +3410,7 @@ initSettingsModal({
           ...me,
           authProviders: {
             ...(me.authProviders || {}),
-            googleClientId: getGoogleClientId() || null
+            googleClientId: getBuildGoogleClientId() || null
           }
         };
         showAuthGate({ mode: 'register' });
@@ -3327,6 +3418,10 @@ initSettingsModal({
         // Ignore refresh error.
       }
       return;
+    }
+    if (!el('authGateSection')?.classList.contains('hidden')) {
+      await renderGoogleAuthControls();
+      updateGoogleSetupDrawerVisibility();
     }
     if (summary.hadApiOverride && !staticBackend) {
       setRemoteSessionToken('');

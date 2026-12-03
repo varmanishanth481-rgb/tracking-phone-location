@@ -5,7 +5,9 @@ export const APP_SETTINGS_STORAGE_KEY = 'echotrace_app_settings_v1';
 export const STORAGE_PREFERENCE_KEYS = Object.freeze({
   appSettings: APP_SETTINGS_STORAGE_KEY,
   readinessChecklist: 'echotrace_android_checklist',
-  apiBaseOverride: 'echotrace_api_base'
+  apiBaseOverride: 'echotrace_api_base',
+  googleClientId: 'echotrace_google_client_id',
+  firebaseAuthConfig: 'echotrace_firebase_auth_config'
 });
 
 export const STORAGE_DATA_KEYS = Object.freeze({
@@ -123,6 +125,22 @@ export function getStorageInventory({
       id: 'apiBaseOverride',
       label: 'Custom Backend API URL',
       key: STORAGE_PREFERENCE_KEYS.apiBaseOverride,
+      scope: 'local',
+      category: 'preference',
+      store: localStorageObj
+    },
+    {
+      id: 'googleClientId',
+      label: 'Google OAuth Web Client ID',
+      key: STORAGE_PREFERENCE_KEYS.googleClientId,
+      scope: 'local',
+      category: 'preference',
+      store: localStorageObj
+    },
+    {
+      id: 'firebaseAuthConfig',
+      label: 'Firebase Web Auth Config',
+      key: STORAGE_PREFERENCE_KEYS.firebaseAuthConfig,
       scope: 'local',
       category: 'preference',
       store: localStorageObj

@@ -298,8 +298,10 @@ fun AuthGateScreen(
                             } catch (err: GoogleIdTokenParsingException) {
                                 viewModel.reportAuthError("Invalid Google ID token: ${err.message}")
                             } catch (err: GetCredentialException) {
-                                viewModel.reportAuthError(err.message ?: "Google Sign-In failed.")
+                                showGoogleConfigEditor = true
+                                viewModel.reportAuthError(err.message ?: "Google Sign-In failed. Verify your Web Client ID and Google Play Services configuration.")
                             } catch (err: Throwable) {
+                                showGoogleConfigEditor = true
                                 viewModel.reportAuthError(err.message ?: "Google Sign-In failed.")
                             } finally {
                                 googleInFlight = false
@@ -330,6 +332,20 @@ fun AuthGateScreen(
                     }
                 }
 
+                TextButton(
+                    onClick = { showGoogleConfigEditor = !showGoogleConfigEditor },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        when {
+                            showGoogleConfigEditor -> "Hide Google Client ID Settings"
+                            state.hasGoogleClientIdOverride -> "Change / Clear Saved Google Client ID"
+                            state.googleClientId.isNotBlank() -> "Google OAuth Setup / Troubleshoot"
+                            else -> "Configure Google OAuth Web Client ID"
+                        }
+                    )
+                }
+
                 if (showGoogleConfigEditor) {
                     OutlinedTextField(
                         value = googleClientIdInput,
@@ -339,16 +355,31 @@ fun AuthGateScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.saveGoogleClientIdOverride(googleClientIdInput)
-                            if (googleClientIdInput.isNotBlank()) {
-                                showGoogleConfigEditor = false
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Save Google Client ID")
+                        OutlinedButton(
+                            onClick = {
+                                if (viewModel.saveGoogleClientIdOverride(googleClientIdInput) && googleClientIdInput.isNotBlank()) {
+                                    showGoogleConfigEditor = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save Client ID")
+                        }
+                        if (state.hasGoogleClientIdOverride || googleClientIdInput.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    googleClientIdInput = ""
+                                    viewModel.saveGoogleClientIdOverride("")
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Clear Saved ID")
+                            }
+                        }
                     }
                 }
 

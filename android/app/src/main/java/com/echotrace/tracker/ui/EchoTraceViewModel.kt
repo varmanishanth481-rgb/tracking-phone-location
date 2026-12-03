@@ -69,6 +69,7 @@ data class EchoTraceUiState(
     val hasRegisteredUsers: Boolean = false,
     val googleAuthAvailable: Boolean = false,
     val googleClientId: String = "",
+    val hasGoogleClientIdOverride: Boolean = false,
     val currentUser: OwnerUser? = null,
     val authError: String? = null,
     val pendingMfaToken: String? = null,
@@ -123,6 +124,7 @@ class EchoTraceViewModel @Inject constructor(
     private val stateHolder: ServiceStateHolder
 ) : ViewModel() {
 
+    private var serverGoogleClientId: String? = null
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<EchoTraceUiState> = _uiState.asStateFlow()
 
@@ -166,6 +168,7 @@ class EchoTraceViewModel @Inject constructor(
             currentUser = prefs.loadSavedOwnerUser(),
             googleClientId = resolveEffectiveGoogleClientId(),
             googleAuthAvailable = resolveEffectiveGoogleClientId().isNotBlank(),
+            hasGoogleClientIdOverride = prefs.googleClientId.isNotBlank(),
             pairedDeviceId = prefs.pairedDeviceId,
             pairedBeaconToken = prefs.pairedBeaconToken,
             pairedDeviceName = prefs.pairedDeviceName,
@@ -252,20 +255,65 @@ class EchoTraceViewModel @Inject constructor(
         _uiState.update { it.copy(isBusy = false, authError = message) }
     }
 
-    fun saveGoogleClientIdOverride(clientId: String) {
-        prefs.googleClientId = clientId.trim()
-        val resolved = resolveEffectiveGoogleClientId(_uiState.value.googleClientId.takeIf { it.isNotBlank() })
+    fun saveGoogleClientIdOverride(clientId: String): Boolean {
+        val raw = clientId.trim()
+        val unquoted = if (raw.length >= 2 && ((raw.startsWith("\"") && raw.endsWith("\"")) || (raw.startsWith("'") && raw.endsWith("'")))) {
+            raw.substring(1, raw.length - 1).trim()
+        } else {
+            raw
+        }
+        val candidate = if (unquoted.contains(',')) {
+            unquoted.split(',').map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+        } else {
+            unquoted
+        }
+
+        if (candidate.isBlank()) {
+            prefs.googleClientId = ""
+            val resolved = resolveEffectiveGoogleClientId(serverGoogleClientId)
+            _uiState.update {
+                it.copy(
+                    googleClientId = resolved,
+                    googleAuthAvailable = resolved.isNotBlank(),
+                    hasGoogleClientIdOverride = false,
+                    authError = null
+                )
+            }
+            setMessage("Cleared local Google Client ID override.")
+            return true
+        }
+
+        val error = when {
+            candidate.startsWith("AIza", ignoreCase = true) ->
+                "That looks like a Firebase Web API Key (AIza...), not an OAuth Web Client ID (*.apps.googleusercontent.com)."
+            candidate.startsWith("GOCSPX-", ignoreCase = true) ->
+                "That looks like an OAuth Client Secret (GOCSPX-...), not a Google OAuth Web Client ID."
+            candidate.equals("123456-abc.apps.googleusercontent.com", ignoreCase = true) ||
+                candidate.equals("123456789-abc.apps.googleusercontent.com", ignoreCase = true) ||
+                candidate.startsWith("your-", ignoreCase = true) ||
+                candidate.startsWith("replace-with-", ignoreCase = true) ->
+                "Replace the example placeholder with your real Google Cloud OAuth Web Client ID."
+            !Regex("^[A-Za-z0-9._-]+\\.apps\\.googleusercontent\\.com$").matches(candidate) ->
+                "Invalid Google OAuth Web Client ID. Copy the Web application Client ID ending in .apps.googleusercontent.com."
+            else -> null
+        }
+
+        if (error != null) {
+            _uiState.update { it.copy(authError = error) }
+            return false
+        }
+
+        prefs.googleClientId = candidate
         _uiState.update {
             it.copy(
-                googleClientId = prefs.googleClientId.ifBlank { resolved },
-                googleAuthAvailable = prefs.googleClientId.isNotBlank() || resolved.isNotBlank(),
+                googleClientId = candidate,
+                googleAuthAvailable = true,
+                hasGoogleClientIdOverride = true,
                 authError = null
             )
         }
-        setMessage(
-            if (prefs.googleClientId.isNotBlank()) "Google OAuth Client ID saved."
-            else "Cleared local Google Client ID override."
-        )
+        setMessage("Google OAuth Client ID saved.")
+        return true
     }
 
     private fun resolveEffectiveGoogleClientId(serverClientId: String? = null): String {
@@ -412,7 +460,8 @@ class EchoTraceViewModel @Inject constructor(
 
             val authMe = runCatching { apiClient.getAuthMe() }.getOrNull()
             if (authMe != null) {
-                val effectiveGoogleClientId = resolveEffectiveGoogleClientId(authMe.authProviders.googleClientId)
+                serverGoogleClientId = authMe.authProviders.googleClientId?.trim()?.takeIf { it.isNotBlank() }
+                val effectiveGoogleClientId = resolveEffectiveGoogleClientId(serverGoogleClientId)
                 val googleAvailable = authMe.authProviders.googleEnabled || effectiveGoogleClientId.isNotBlank()
                 if (!authMe.authenticated) {
                     prefs.clearOwnerSession()
@@ -429,6 +478,7 @@ class EchoTraceViewModel @Inject constructor(
                             hasRegisteredUsers = authMe.hasRegisteredUsers,
                             googleAuthAvailable = googleAvailable,
                             googleClientId = effectiveGoogleClientId,
+                            hasGoogleClientIdOverride = prefs.googleClientId.isNotBlank(),
                             currentUser = null,
                             devices = emptyList(),
                             selectedDeviceId = null
@@ -447,6 +497,7 @@ class EchoTraceViewModel @Inject constructor(
                         hasRegisteredUsers = authMe.hasRegisteredUsers,
                         googleAuthAvailable = googleAvailable,
                         googleClientId = effectiveGoogleClientId,
+                        hasGoogleClientIdOverride = prefs.googleClientId.isNotBlank(),
                         currentUser = authMe.user ?: it.currentUser
                     )
                 }

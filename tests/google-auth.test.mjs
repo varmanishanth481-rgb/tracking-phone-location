@@ -8,6 +8,9 @@ import { createAppServer } from '../server/app.mjs';
 import { loadConfig } from '../server/config.mjs';
 import { generateTotpCode } from '../server/mfa.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
+import { getGoogleClientId, setGoogleClientId, validateGoogleClientId } from '../web/js/api-client.js';
+import { STORAGE_PREFERENCE_KEYS, resetStoragePreferences } from '../web/js/app-settings.js';
+import { createMemoryStorage } from '../web/js/safe-storage.js';
 import { createStaticBackend } from '../web/js/static-preview.js';
 
 async function startGoogleAuthTestServer({ requireMfa = true, googleTrustsMfa = false } = {}) {
@@ -439,6 +442,76 @@ test('Web frontend exposes optional MFA sign-up checkbox and MFA skip action', a
   assert.ok(html.includes('id="authRegEnableMfaCheckbox"'));
   assert.equal(/id="authRegEnableMfaCheckbox"[^>]*\bchecked\b/.test(html), false);
   assert.ok(html.includes('id="authMfaSkipBtn"'));
+  assert.ok(html.includes('id="authToggleGoogleSetupBtn"'));
+  assert.ok(html.includes('id="authClearGoogleClientBtn"'));
   assert.ok(js.includes('/api/auth/mfa/skip'));
   assert.ok(js.includes('/api/auth/mfa/enroll'));
+});
+
+test('Google Client ID validation rejects API keys, secrets, placeholders, and allows recovery from corrupt overrides', async () => {
+  assert.deepEqual(validateGoogleClientId(' "111.apps.googleusercontent.com" '), {
+    valid: true,
+    clientId: '111.apps.googleusercontent.com',
+    error: null
+  });
+  assert.deepEqual(validateGoogleClientId('111.apps.googleusercontent.com, 222.apps.googleusercontent.com'), {
+    valid: true,
+    clientId: '111.apps.googleusercontent.com',
+    error: null
+  });
+
+  assert.equal(validateGoogleClientId('AIzaSyExampleKey123').valid, false);
+  assert.match(validateGoogleClientId('AIzaSyExampleKey123').error, /API Key/i);
+  assert.equal(validateGoogleClientId('GOCSPX-secretValue').valid, false);
+  assert.match(validateGoogleClientId('GOCSPX-secretValue').error, /Client Secret/i);
+  assert.equal(validateGoogleClientId('123456789-abc.apps.googleusercontent.com').valid, false);
+  assert.equal(validateGoogleClientId('your-google-oauth-client-id.apps.googleusercontent.com').valid, false);
+  assert.equal(validateGoogleClientId('https://accounts.google.com').valid, false);
+
+  assert.throws(() => loadConfig({ GOOGLE_CLIENT_ID: '123456789-abc.apps.googleusercontent.com' }), /GOOGLE_CLIENT_ID/);
+  assert.throws(() => loadConfig({ GOOGLE_CLIENT_ID: 'AIzaSyNotAClientId' }), /GOOGLE_CLIENT_ID/);
+  assert.deepEqual(loadConfig({ GOOGLE_CLIENT_ID: '"333.apps.googleusercontent.com"' }).googleClientIds, [
+    '333.apps.googleusercontent.com'
+  ]);
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'echotrace-gbuild-invalid-'));
+  const outDir = path.join(tmpRoot, 'dist');
+  try {
+    await assert.rejects(
+      () => buildFrontend({ outDir, googleClientId: 'AIzaSyNotAClientId' }),
+      /ECHOTRACE_GOOGLE_CLIENT_ID/
+    );
+    await assert.rejects(
+      () => buildFrontend({ outDir, googleClientId: '123456789-abc.apps.googleusercontent.com' }),
+      /ECHOTRACE_GOOGLE_CLIENT_ID/
+    );
+    const manifest = await buildFrontend({
+      outDir,
+      googleClientId: '"111.apps.googleusercontent.com, 222.apps.googleusercontent.com"'
+    });
+    assert.equal(manifest.googleClientId, '111.apps.googleusercontent.com');
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+
+  const localMem = createMemoryStorage();
+  const prevLocal = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { value: localMem, configurable: true, writable: true });
+  try {
+    assert.throws(() => setGoogleClientId('AIzaSyBadValue'), /API Key/i);
+    assert.equal(setGoogleClientId(' "444.apps.googleusercontent.com" '), '444.apps.googleusercontent.com');
+    assert.equal(getGoogleClientId(), '444.apps.googleusercontent.com');
+
+    localMem.setItem(STORAGE_PREFERENCE_KEYS.googleClientId, 'corrupt-client-id');
+    assert.equal(getGoogleClientId(), '');
+
+    localMem.setItem(STORAGE_PREFERENCE_KEYS.googleClientId, '444.apps.googleusercontent.com');
+    localMem.setItem(STORAGE_PREFERENCE_KEYS.firebaseAuthConfig, JSON.stringify({ projectId: 'demo' }));
+    resetStoragePreferences({ includeVaultData: false, localStorageObj: localMem, sessionStorageObj: createMemoryStorage() });
+    assert.equal(localMem.getItem(STORAGE_PREFERENCE_KEYS.googleClientId), null);
+    assert.equal(localMem.getItem(STORAGE_PREFERENCE_KEYS.firebaseAuthConfig), null);
+  } finally {
+    if (prevLocal) Object.defineProperty(globalThis, 'localStorage', prevLocal);
+    else delete globalThis.localStorage;
+  }
 });

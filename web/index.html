@@ -83,13 +83,19 @@
           <span id="authGoogleBtnLabel">Continue with Google</span>
         </button>
 
+        <div id="authGoogleSetupToggleRow" class="auth-footer-hint" style="margin-top: 2px;">
+          <button id="authToggleGoogleSetupBtn" class="auth-inline-link" type="button">Google OAuth setup / fix 401 invalid_client</button>
+        </div>
+
         <div id="authGoogleSetupBox" class="auth-helper-box stack-sm hidden">
           <div id="authGoogleSetupHint" class="panel-sub" style="font-size: 0.78rem;"></div>
+          <div id="authGoogleOriginHint" class="panel-sub" style="font-size: 0.75rem;"></div>
           <div id="authGoogleClientConfigRow" class="stack-sm">
             <label class="field-label" for="authGoogleClientIdInput">Google OAuth Web Client ID</label>
             <div class="row-wrap">
               <input id="authGoogleClientIdInput" class="input" type="text" placeholder="123456789-abc.apps.googleusercontent.com" style="flex: 1; min-width: 180px;" />
               <button id="authSaveGoogleClientBtn" class="btn btn-primary btn-sm" type="button">Save &amp; Use Google</button>
+              <button id="authClearGoogleClientBtn" class="btn btn-sm hidden" type="button">Clear Saved ID</button>
             </div>
           </div>
           <form id="authGooglePreviewForm" class="stack-sm hidden">
