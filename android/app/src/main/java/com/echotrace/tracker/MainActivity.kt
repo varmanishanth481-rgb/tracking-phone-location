@@ -2,10 +2,11 @@ package com.echotrace.tracker
 
 import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,7 +47,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.echotrace.tracker.ui.EchoTraceViewModel
 import com.echotrace.tracker.ui.screens.AuthGateScreen
@@ -68,25 +68,60 @@ private data class NavTab(
 class MainActivity : ComponentActivity() {
 
     private val viewModel: EchoTraceViewModel by viewModels()
-    private var hasLocationPermission by mutableStateOf(false)
+    private var locationPermissionState by mutableStateOf(LocationPermissionUiState())
+    private var hasPromptedLocation by mutableStateOf(false)
+    private var pendingPermissionAction: (() -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        hasLocationPermission = checkLocationPermission()
+    ) { grants ->
+        hasPromptedLocation = true
+        val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION]
+            ?: LocationPermissionHelper.hasFineLocationPermission(this)
+        val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION]
+            ?: LocationPermissionHelper.hasCoarseLocationPermission(this)
+        val notif = grants[Manifest.permission.POST_NOTIFICATIONS]
+            ?: LocationPermissionHelper.isNotificationsGranted(this)
+        val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+
+        val resolved = LocationPermissionHelper.resolvePromptOutcome(
+            fineGranted = fine,
+            coarseGranted = coarse,
+            notificationsGranted = notif,
+            shouldShowFineRationale = showRationale,
+            hasPromptedBefore = hasPromptedLocation
+        )
+        locationPermissionState = resolved
+        viewModel.updateLocationPermissionState(resolved)
+
+        val pending = pendingPermissionAction
+        pendingPermissionAction = null
+
+        if (resolved.hasAnyLocation) {
+            if (!resolved.hasPreciseLocation) {
+                viewModel.reportPermissionWarning(resolved.denialMessage)
+            }
+            pending?.invoke()
+        } else {
+            viewModel.reportPermissionDenied(resolved)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        hasLocationPermission = checkLocationPermission()
+        refreshPermissionState()
         handleDeepLinkIntent(intent)
 
         setContent {
             EchoTraceTheme {
                 EchoTraceRootApp(
                     viewModel = viewModel,
-                    hasLocationPermission = hasLocationPermission,
-                    onRequestPermissions = { requestRequiredPermissions() },
+                    locationPermission = locationPermissionState,
+                    onRequestPermissions = { onGranted -> requestRequiredPermissions(onGranted) },
+                    onOpenAppSettings = { openAppLocationSettings() },
                     onOpenMaps = { lat, lng -> openExternalMaps(lat, lng) }
                 )
             }
@@ -100,7 +135,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hasLocationPermission = checkLocationPermission()
+        refreshPermissionState()
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {
@@ -108,13 +143,33 @@ class MainActivity : ComponentActivity() {
         viewModel.pairFromLinkOrManual(uriString, "", "")
     }
 
-    private fun checkLocationPermission(): Boolean {
-        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        return fine || coarse
+    private fun refreshPermissionState() {
+        val updated = LocationPermissionHelper.checkCurrentUiState(
+            this,
+            previousPermanentlyDenied = locationPermissionState.permanentlyDenied
+        )
+        locationPermissionState = updated
+        viewModel.updateLocationPermissionState(updated)
     }
 
-    private fun requestRequiredPermissions() {
+    private fun requestRequiredPermissions(onGranted: (() -> Unit)? = null) {
+        val current = LocationPermissionHelper.checkCurrentUiState(
+            this,
+            previousPermanentlyDenied = locationPermissionState.permanentlyDenied
+        )
+        if (current.hasPreciseLocation) {
+            locationPermissionState = current
+            viewModel.updateLocationPermissionState(current)
+            onGranted?.invoke()
+            return
+        }
+        if (current.permanentlyDenied) {
+            viewModel.reportPermissionDenied(current)
+            openAppLocationSettings()
+            return
+        }
+
+        pendingPermissionAction = onGranted
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
@@ -123,6 +178,16 @@ class MainActivity : ComponentActivity() {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun openAppLocationSettings() {
+        val settingsIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(settingsIntent) }
     }
 
     private fun openExternalMaps(lat: Double, lng: Double) {
@@ -143,8 +208,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun EchoTraceRootApp(
     viewModel: EchoTraceViewModel,
-    hasLocationPermission: Boolean,
-    onRequestPermissions: () -> Unit,
+    locationPermission: LocationPermissionUiState,
+    onRequestPermissions: (((() -> Unit)?) -> Unit),
+    onOpenAppSettings: () -> Unit,
     onOpenMaps: (Double, Double) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -258,7 +324,7 @@ private fun EchoTraceRootApp(
                 AuthGateScreen(state = state, viewModel = viewModel)
             } else {
                 when (selectedTab) {
-                    0 -> BeaconGuardScreen(state, viewModel, hasLocationPermission, onRequestPermissions, onOpenMaps)
+                    0 -> BeaconGuardScreen(state, viewModel, locationPermission, onRequestPermissions, onOpenAppSettings, onOpenMaps)
                     1 -> OwnerRadarScreen(state, viewModel, onOpenMaps)
                     2 -> QrFinderScreen(state, viewModel, onOpenMaps)
                     3 -> PrivacyTriageScreen(state, viewModel)

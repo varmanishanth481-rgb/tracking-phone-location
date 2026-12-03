@@ -1,0 +1,389 @@
+export const HIGH_ACCURACY_GEO_OPTIONS = Object.freeze({
+  enableHighAccuracy: true,
+  timeout: 20_000,
+  maximumAge: 0
+});
+
+export const GEO_ERROR_CODES = Object.freeze({
+  PERMISSION_DENIED: 1,
+  POSITION_UNAVAILABLE: 2,
+  TIMEOUT: 3
+});
+
+export function isGeolocationSupported(navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined) {
+  return Boolean(
+    navigatorObj &&
+      navigatorObj.geolocation &&
+      typeof navigatorObj.geolocation.getCurrentPosition === 'function' &&
+      typeof navigatorObj.geolocation.watchPosition === 'function'
+  );
+}
+
+export function isSecureGeolocationContext(windowObj = typeof window !== 'undefined' ? window : undefined) {
+  if (!windowObj) return true;
+  if (typeof windowObj.isSecureContext === 'boolean') {
+    return windowObj.isSecureContext;
+  }
+  const proto = windowObj.location?.protocol;
+  const host = String(windowObj.location?.hostname || '').toLowerCase();
+  if (proto === 'https:') return true;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+export async function queryGeolocationPermission(
+  navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined
+) {
+  try {
+    if (!navigatorObj?.permissions || typeof navigatorObj.permissions.query !== 'function') {
+      return { state: 'unknown', permissionStatus: null };
+    }
+    const status = await navigatorObj.permissions.query({ name: 'geolocation' });
+    const state = status?.state;
+    if (state === 'granted' || state === 'denied' || state === 'prompt') {
+      return { state, permissionStatus: status };
+    }
+    return { state: 'unknown', permissionStatus: status || null };
+  } catch {
+    return { state: 'unknown', permissionStatus: null };
+  }
+}
+
+export function classifyGeolocationError(geoErr, { isSecureContext = true } = {}) {
+  const code = Number(geoErr?.code);
+  const rawMessage = String(geoErr?.message || '').trim();
+
+  if (!isSecureContext) {
+    return {
+      code: GEO_ERROR_CODES.PERMISSION_DENIED,
+      kind: 'insecure_context',
+      denied: true,
+      retryable: false,
+      title: 'HTTPS Required for Location Access',
+      message:
+        'Browser geolocation requires HTTPS (or localhost). Open this page over HTTPS to share high-accuracy GPS.'
+    };
+  }
+
+  if (code === GEO_ERROR_CODES.PERMISSION_DENIED) {
+    return {
+      code: GEO_ERROR_CODES.PERMISSION_DENIED,
+      kind: 'permission_denied',
+      denied: true,
+      retryable: true,
+      title: 'Location Permission Denied',
+      message:
+        'Location access was denied. Allow Location permission for this site in your browser settings, then retry.'
+    };
+  }
+
+  if (code === GEO_ERROR_CODES.POSITION_UNAVAILABLE) {
+    return {
+      code: GEO_ERROR_CODES.POSITION_UNAVAILABLE,
+      kind: 'position_unavailable',
+      denied: false,
+      retryable: true,
+      title: 'GPS Signal Unavailable',
+      message: `Location signal unavailable${rawMessage ? ` (${rawMessage})` : ''}. Ensure device GPS / Location Services are turned on.`
+    };
+  }
+
+  if (code === GEO_ERROR_CODES.TIMEOUT) {
+    return {
+      code: GEO_ERROR_CODES.TIMEOUT,
+      kind: 'timeout',
+      denied: false,
+      retryable: true,
+      title: 'High-Accuracy GPS Timed Out',
+      message:
+        'Timed out waiting for a high-accuracy GPS lock. Move near a window or outdoors and try again.'
+    };
+  }
+
+  return {
+    code: Number.isFinite(code) ? code : 0,
+    kind: 'unknown',
+    denied: false,
+    retryable: true,
+    title: 'Location Error',
+    message: rawMessage || 'Unable to acquire device location.'
+  };
+}
+
+export function extractValidCoordinates(pos) {
+  const coords = pos?.coords;
+  const lat = Number(coords?.latitude);
+  const lng = Number(coords?.longitude);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+    return null;
+  }
+  const accuracyMeters = Number.isFinite(Number(coords?.accuracy)) && Number(coords.accuracy) >= 0
+    ? Number(coords.accuracy)
+    : null;
+  const speedMps = Number.isFinite(Number(coords?.speed)) && Number(coords.speed) >= 0
+    ? Number(coords.speed)
+    : null;
+  const headingDeg = Number.isFinite(Number(coords?.heading)) && Number(coords.heading) >= 0
+    ? Number(coords.heading)
+    : null;
+
+  return {
+    lat,
+    lng,
+    accuracyMeters,
+    speedMps,
+    headingDeg
+  };
+}
+
+export function shouldAcceptFixUpdate({
+  lastSentAtMs = 0,
+  lastAccuracyMeters = null,
+  nextAccuracyMeters = null,
+  nowMs = Date.now(),
+  minIntervalMs = 300_000,
+  minRefinementIntervalMs = 2_000
+} = {}) {
+  if (!lastSentAtMs || nowMs - lastSentAtMs >= minIntervalMs) {
+    return true;
+  }
+  if (nowMs - lastSentAtMs < minRefinementIntervalMs) {
+    return false;
+  }
+  if (
+    Number.isFinite(lastAccuracyMeters) &&
+    Number.isFinite(nextAccuracyMeters) &&
+    lastAccuracyMeters > 50 &&
+    nextAccuracyMeters <= 50 &&
+    nextAccuracyMeters < lastAccuracyMeters * 0.5
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function requestHighAccuracyPosition({
+  navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined,
+  windowObj = typeof window !== 'undefined' ? window : undefined,
+  timeoutMs = HIGH_ACCURACY_GEO_OPTIONS.timeout,
+  maximumAgeMs = HIGH_ACCURACY_GEO_OPTIONS.maximumAge
+} = {}) {
+  const secure = isSecureGeolocationContext(windowObj);
+  if (!secure) {
+    return {
+      ok: false,
+      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false }),
+      permissionStatus: null
+    };
+  }
+
+  if (!isGeolocationSupported(navigatorObj)) {
+    return {
+      ok: false,
+      error: {
+        code: 0,
+        kind: 'unsupported',
+        denied: false,
+        retryable: false,
+        title: 'Geolocation Unsupported',
+        message: 'Geolocation API is not available in this browser.'
+      },
+      permissionStatus: null
+    };
+  }
+
+  const { state, permissionStatus } = await queryGeolocationPermission(navigatorObj);
+  if (state === 'denied') {
+    return {
+      ok: false,
+      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true }),
+      permissionStatus
+    };
+  }
+
+  const geoOptions = {
+    enableHighAccuracy: true,
+    timeout: timeoutMs,
+    maximumAge: maximumAgeMs
+  };
+
+  return new Promise((resolve) => {
+    try {
+      navigatorObj.geolocation.getCurrentPosition(
+        (pos) => {
+          const coords = extractValidCoordinates(pos);
+          if (!coords) {
+            resolve({
+              ok: false,
+              error: {
+                code: 0,
+                kind: 'invalid_coordinates',
+                denied: false,
+                retryable: true,
+                title: 'Invalid GPS Coordinates',
+                message: 'Browser returned out-of-range or empty GPS coordinates.'
+              },
+              permissionStatus
+            });
+            return;
+          }
+          resolve({ ok: true, position: pos, coords, permissionStatus });
+        },
+        (geoErr) => {
+          resolve({
+            ok: false,
+            error: classifyGeolocationError(geoErr, { isSecureContext: true }),
+            permissionStatus
+          });
+        },
+        geoOptions
+      );
+    } catch (err) {
+      resolve({
+        ok: false,
+        error: classifyGeolocationError(err, { isSecureContext: true }),
+        permissionStatus
+      });
+    }
+  });
+}
+
+export async function observeGeolocationPermissionChange(
+  onPermissionChange,
+  navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined
+) {
+  const { state, permissionStatus } = await queryGeolocationPermission(navigatorObj);
+  if (!permissionStatus || typeof permissionStatus.addEventListener !== 'function') {
+    return { state, stop: () => {} };
+  }
+  const listener = () => {
+    onPermissionChange?.(permissionStatus.state);
+  };
+  permissionStatus.addEventListener('change', listener);
+  return {
+    state,
+    stop: () => {
+      permissionStatus.removeEventListener?.('change', listener);
+    }
+  };
+}
+
+export async function startHighAccuracyWatch({
+  navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined,
+  windowObj = typeof window !== 'undefined' ? window : undefined,
+  onPosition,
+  onError,
+  onPermissionChange,
+  timeoutMs = HIGH_ACCURACY_GEO_OPTIONS.timeout,
+  maximumAgeMs = HIGH_ACCURACY_GEO_OPTIONS.maximumAge
+} = {}) {
+  let watchId = null;
+  let stopped = false;
+  let permissionStatus = null;
+  let permissionListener = null;
+
+  const stop = () => {
+    stopped = true;
+    if (watchId !== null && navigatorObj?.geolocation && typeof navigatorObj.geolocation.clearWatch === 'function') {
+      navigatorObj.geolocation.clearWatch(watchId);
+      watchId = null;
+    }
+    if (permissionStatus && permissionListener && typeof permissionStatus.removeEventListener === 'function') {
+      permissionStatus.removeEventListener('change', permissionListener);
+      permissionListener = null;
+    }
+  };
+
+  const secure = isSecureGeolocationContext(windowObj);
+  if (!secure) {
+    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false }));
+    return { active: false, permissionStatus: null, stop };
+  }
+
+  if (!isGeolocationSupported(navigatorObj)) {
+    onError?.({
+      code: 0,
+      kind: 'unsupported',
+      denied: false,
+      retryable: false,
+      title: 'Geolocation Unsupported',
+      message: 'Geolocation is unsupported in this browser.'
+    });
+    return { active: false, permissionStatus: null, stop };
+  }
+
+  const permResult = await queryGeolocationPermission(navigatorObj);
+  permissionStatus = permResult.permissionStatus;
+
+  if (permissionStatus && typeof permissionStatus.addEventListener === 'function') {
+    permissionListener = () => {
+      if (stopped) return;
+      const nextState = permissionStatus.state;
+      if (nextState === 'denied' && watchId !== null) {
+        navigatorObj.geolocation.clearWatch?.(watchId);
+        watchId = null;
+      }
+      onPermissionChange?.(nextState);
+    };
+    permissionStatus.addEventListener('change', permissionListener);
+  }
+
+  if (stopped) {
+    stop();
+    return { active: false, permissionStatus, stop };
+  }
+
+  if (permResult.state === 'denied') {
+    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true }));
+    return { active: false, permissionStatus, stop };
+  }
+
+  const geoOptions = {
+    enableHighAccuracy: true,
+    timeout: timeoutMs,
+    maximumAge: maximumAgeMs
+  };
+
+  let failedWithDenial = false;
+  try {
+    const rawId = navigatorObj.geolocation.watchPosition(
+      (pos) => {
+        if (stopped || failedWithDenial) return;
+        const coords = extractValidCoordinates(pos);
+        if (!coords) return;
+        onPosition?.(pos, coords);
+      },
+      (geoErr) => {
+        if (stopped) return;
+        const classified = classifyGeolocationError(geoErr, { isSecureContext: true });
+        if (classified.denied) {
+          failedWithDenial = true;
+          if (watchId !== null) {
+            navigatorObj.geolocation.clearWatch?.(watchId);
+            watchId = null;
+          }
+        }
+        onError?.(classified);
+      },
+      geoOptions
+    );
+    if (failedWithDenial || stopped) {
+      if (rawId !== undefined && rawId !== null) {
+        navigatorObj.geolocation.clearWatch?.(rawId);
+      }
+      watchId = null;
+    } else {
+      watchId = rawId ?? null;
+    }
+  } catch (err) {
+    onError?.(classifyGeolocationError(err, { isSecureContext: true }));
+    return { active: false, permissionStatus, stop };
+  }
+
+  return {
+    get active() {
+      return !stopped && watchId !== null;
+    },
+    permissionStatus,
+    stop
+  };
+}

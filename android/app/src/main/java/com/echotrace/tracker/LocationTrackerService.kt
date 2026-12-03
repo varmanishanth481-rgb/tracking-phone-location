@@ -23,10 +23,8 @@ import com.echotrace.tracker.network.BeaconWebSocketManager
 import com.echotrace.tracker.network.EchoTraceApiClient
 import com.echotrace.tracker.util.AlarmTonePlayer
 import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
@@ -132,12 +130,41 @@ class LocationTrackerService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, createOngoingNotification())
+        val accessLevel = LocationPermissionHelper.checkAccessLevel(this)
+        if (accessLevel == LocationAccessLevel.DENIED) {
+            stateHolder.update {
+                it.copy(
+                    isRunning = false,
+                    lastError = LocationPermissionHelper.buildDenialMessage(LocationAccessLevel.DENIED, permanentlyDenied = false)
+                )
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val startedForeground = runCatching {
+            startForeground(NOTIFICATION_ID, createOngoingNotification())
+            true
+        }.getOrElse { err ->
+            stateHolder.update {
+                it.copy(
+                    isRunning = false,
+                    lastError = "Location permission required for foreground beacon: ${err.message}"
+                )
+            }
+            stopSelf()
+            false
+        }
+        if (!startedForeground) {
+            return START_NOT_STICKY
+        }
+
+        val coarseWarning = LocationPermissionHelper.buildDenialMessage(accessLevel, permanentlyDenied = false)
         stateHolder.update {
             it.copy(
                 isRunning = true,
                 queuedOfflineCount = offlineQueue.size(),
-                lastError = null
+                lastError = coarseWarning
             )
         }
 
@@ -151,10 +178,10 @@ class LocationTrackerService : Service() {
         }
 
         when (intent?.action) {
-            ACTION_LAST_GASP_SOS -> triggerSingleFix(eventType = "last_gasp_sos", highAccuracy = true)
-            ACTION_REQUEST_CHECKIN -> triggerSingleFix(eventType = "manual_checkin", highAccuracy = true)
+            ACTION_LAST_GASP_SOS -> triggerSingleFix(eventType = "last_gasp_sos")
+            ACTION_REQUEST_CHECKIN -> triggerSingleFix(eventType = "manual_checkin")
             ACTION_FLUSH_OFFLINE_QUEUE -> serviceScope.launch { flushOfflineQueueIfAny() }
-            else -> triggerSingleFix(eventType = "manual_checkin", highAccuracy = false)
+            else -> triggerSingleFix(eventType = "manual_checkin")
         }
 
         return START_STICKY
@@ -163,50 +190,86 @@ class LocationTrackerService : Service() {
     @SuppressLint("MissingPermission")
     private fun requestLocationSchedule(highFreq: Boolean) {
         runCatching { fused.removeLocationUpdates(locationCallback) }
-        val intervalMs = if (highFreq) {
-            30_000L
-        } else {
-            consentManager.getIntervalSeconds().toLong().coerceAtLeast(30L) * 1000L
+        locationUpdatesStarted = false
+        val accessLevel = LocationPermissionHelper.checkAccessLevel(this)
+        if (accessLevel == LocationAccessLevel.DENIED) {
+            stateHolder.update {
+                it.copy(
+                    isRunning = false,
+                    lastError = LocationPermissionHelper.buildDenialMessage(LocationAccessLevel.DENIED, permanentlyDenied = false)
+                )
+            }
+            stopSelf()
+            return
         }
-        val priority = if (highFreq) {
-            Priority.PRIORITY_HIGH_ACCURACY
-        } else {
-            Priority.PRIORITY_BALANCED_POWER_ACCURACY
-        }
-        val req = LocationRequest.Builder(priority, intervalMs)
-            .setMinUpdateIntervalMillis((intervalMs / 2).coerceAtLeast(15_000L))
-            .setWaitForAccurateLocation(highFreq)
-            .build()
 
-        runCatching {
+        val intervalMs = LocationPermissionHelper.computeLocationIntervalMs(
+            highFreq = highFreq,
+            intervalSeconds = consentManager.getIntervalSeconds()
+        )
+        val req = LocationPermissionHelper.buildHighAccuracyLocationRequest(intervalMs)
+
+        try {
             fused.requestLocationUpdates(req, locationCallback, Looper.getMainLooper())
+                .addOnSuccessListener {
+                    locationUpdatesStarted = true
+                }
+                .addOnFailureListener { err ->
+                    locationUpdatesStarted = false
+                    stateHolder.update { it.copy(lastError = "High-accuracy GPS failed: ${err.message}") }
+                }
             locationUpdatesStarted = true
-        }.onFailure { err ->
-            stateHolder.update { it.copy(lastError = "Location permission required: ${err.message}") }
+        } catch (secErr: SecurityException) {
+            locationUpdatesStarted = false
+            stateHolder.update {
+                it.copy(
+                    isRunning = false,
+                    lastError = "Location permission denied: ${secErr.message}"
+                )
+            }
+            stopSelf()
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun triggerSingleFix(eventType: String, highAccuracy: Boolean) {
-        val priority = if (highAccuracy) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
-        runCatching {
-            fused.getCurrentLocation(priority, null)
+    private fun triggerSingleFix(eventType: String) {
+        val accessLevel = LocationPermissionHelper.checkAccessLevel(this)
+        if (accessLevel == LocationAccessLevel.DENIED) {
+            stateHolder.update {
+                it.copy(
+                    lastError = LocationPermissionHelper.buildDenialMessage(LocationAccessLevel.DENIED, permanentlyDenied = false)
+                )
+            }
+            return
+        }
+
+        val currentReq = LocationPermissionHelper.buildCurrentLocationRequest()
+        try {
+            fused.getCurrentLocation(currentReq, null)
                 .addOnSuccessListener { loc ->
                     if (loc != null) {
                         handleLocationFix(loc, eventType)
                     } else {
-                        fused.lastLocation.addOnSuccessListener { fallback ->
-                            if (fallback != null) {
-                                handleLocationFix(fallback, eventType)
+                        try {
+                            fused.lastLocation.addOnSuccessListener { fallback ->
+                                if (fallback != null) {
+                                    handleLocationFix(fallback, eventType)
+                                } else {
+                                    stateHolder.update {
+                                        it.copy(lastError = "Waiting for high-accuracy GPS lock...")
+                                    }
+                                }
                             }
+                        } catch (secErr: SecurityException) {
+                            stateHolder.update { it.copy(lastError = "Location permission denied: ${secErr.message}") }
                         }
                     }
                 }
                 .addOnFailureListener { err ->
                     stateHolder.update { it.copy(lastError = "GPS unavailable: ${err.message}") }
                 }
-        }.onFailure { err ->
-            stateHolder.update { it.copy(lastError = "Location permission required: ${err.message}") }
+        } catch (secErr: SecurityException) {
+            stateHolder.update { it.copy(lastError = "Location permission denied: ${secErr.message}") }
         }
     }
 
@@ -374,7 +437,7 @@ class LocationTrackerService : Service() {
                         ackNote = "Displayed owner lock message"
                     }
                     "request_checkin" -> {
-                        triggerSingleFix(eventType = "manual_checkin", highAccuracy = true)
+                        triggerSingleFix(eventType = "manual_checkin")
                         stateHolder.update {
                             it.copy(lastCommandTitle = "Check-In Requested", lastCommandBody = "Sent immediate high-accuracy fix.")
                         }

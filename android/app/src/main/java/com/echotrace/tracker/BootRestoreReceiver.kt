@@ -16,6 +16,7 @@ class BootRestoreReceiver : BroadcastReceiver() {
         val consentManager = ConsentManager(context)
         val prefs = EchoTracePreferences(context)
         if (!consentManager.hasExplicitConsent() || !prefs.autoStartOnBoot) return
+        if (!LocationPermissionHelper.hasAnyLocationPermission(context)) return
 
         val serviceIntent = Intent(context, LocationTrackerService::class.java).apply {
             action = LocationTrackerService.ACTION_START_TRACKING

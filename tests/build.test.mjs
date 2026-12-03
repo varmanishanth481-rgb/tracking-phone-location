@@ -54,6 +54,8 @@ test('buildFrontend compiles frontend into a standalone static directory for Git
     assert.ok(manifest.css.startsWith('css/styles.'));
     assert.ok(manifest.js['dashboard.js'].startsWith('js/dashboard.'));
     assert.ok(manifest.js['api-client.js'].startsWith('js/api-client.'));
+    assert.ok(manifest.js['geolocation.js'].startsWith('js/geolocation.'));
+    assert.ok(manifest.js['safe-storage.js'].startsWith('js/safe-storage.'));
     assert.ok(manifest.js['static-preview.js'].startsWith('js/static-preview.'));
 
     // .nojekyll, 404.html, and build-manifest.json exist in outDir

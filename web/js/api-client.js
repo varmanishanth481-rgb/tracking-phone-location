@@ -1,3 +1,4 @@
+import { safeLocalStorage, safeSessionStorage } from './safe-storage.js';
 import { createStaticBackend } from './static-preview.js';
 
 const API_BASE_STORAGE_KEY = 'echotrace_api_base';
@@ -34,56 +35,45 @@ export function getBuildApiBase() {
 
 export function getApiBase() {
   try {
-    const params = new URLSearchParams(window.location.search);
+    const search = typeof window !== 'undefined' && window.location ? window.location.search : '';
+    const params = new URLSearchParams(search);
     const paramApi = params.get('api');
     if (paramApi !== null) {
       const normalized = normalizeHttpOrigin(paramApi);
       if (normalized) {
-        localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+        safeLocalStorage.setItem(API_BASE_STORAGE_KEY, normalized);
       } else {
-        localStorage.removeItem(API_BASE_STORAGE_KEY);
-        sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+        safeLocalStorage.removeItem(API_BASE_STORAGE_KEY);
+        safeSessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
       }
       return normalized;
     }
-    return normalizeHttpOrigin(localStorage.getItem(API_BASE_STORAGE_KEY) || '') || getBuildApiBase();
   } catch {
-    return getBuildApiBase();
+    // Ignore URL / storage errors.
   }
+  return normalizeHttpOrigin(safeLocalStorage.getItem(API_BASE_STORAGE_KEY) || '') || getBuildApiBase();
 }
 
 export function setApiBase(raw) {
   const normalized = normalizeHttpOrigin(raw);
-  try {
-    sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-    if (normalized) {
-      localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
-    } else {
-      localStorage.removeItem(API_BASE_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage quota / privacy restrictions.
+  safeSessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+  if (normalized) {
+    safeLocalStorage.setItem(API_BASE_STORAGE_KEY, normalized);
+  } else {
+    safeLocalStorage.removeItem(API_BASE_STORAGE_KEY);
   }
   return normalized;
 }
 
 export function getRemoteSessionToken() {
-  try {
-    return sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
+  return safeSessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || '';
 }
 
 export function setRemoteSessionToken(token) {
-  try {
-    if (token) {
-      sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, String(token));
-    } else {
-      sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage restrictions.
+  if (token) {
+    safeSessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, String(token));
+  } else {
+    safeSessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
   }
 }
 

@@ -15,6 +15,7 @@ class BatteryGuardReceiver : BroadcastReceiver() {
 
         val consentManager = ConsentManager(context)
         if (!consentManager.hasExplicitConsent()) return
+        if (!LocationPermissionHelper.hasAnyLocationPermission(context)) return
 
         val sosIntent = Intent(context, LocationTrackerService::class.java).apply {
             action = LocationTrackerService.ACTION_LAST_GASP_SOS

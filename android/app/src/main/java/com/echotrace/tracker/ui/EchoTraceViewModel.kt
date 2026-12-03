@@ -7,6 +7,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.echotrace.tracker.ConsentManager
+import com.echotrace.tracker.LocationPermissionHelper
+import com.echotrace.tracker.LocationPermissionUiState
 import com.echotrace.tracker.LocationTrackerService
 import com.echotrace.tracker.RecoveryDataManager
 import com.echotrace.tracker.RetentionMode
@@ -76,6 +78,7 @@ data class EchoTraceUiState(
     val intervalSeconds: Int = 300,
     val firebaseConfigured: Boolean = false,
     val firebaseUid: String? = null,
+    val locationPermission: LocationPermissionUiState = LocationPermissionUiState(),
     val serviceState: ServiceLiveState = ServiceLiveState(),
     val ownerWsConnected: Boolean = false,
     val serverReachable: Boolean? = null,
@@ -164,6 +167,7 @@ class EchoTraceViewModel @Inject constructor(
             intervalSeconds = consentManager.getIntervalSeconds(),
             firebaseConfigured = consentManager.isFirebaseConfigured(),
             firebaseUid = consentManager.currentFirebaseUid(),
+            locationPermission = LocationPermissionHelper.checkCurrentUiState(context),
             serviceState = stateHolder.state.value.copy(queuedOfflineCount = offlineQueue.size()),
             checklistState = prefs.getChecklistMap(),
             fsProjectId = prefs.firebaseProjectId,
@@ -541,7 +545,51 @@ class EchoTraceViewModel @Inject constructor(
         setMessage("Paired this device as ${device.name}.")
     }
 
+    fun updateLocationPermissionState(permState: LocationPermissionUiState) {
+        _uiState.update { it.copy(locationPermission = permState) }
+        if (permState.hasPreciseLocation) {
+            stateHolder.update {
+                if (it.lastError?.contains("permission", ignoreCase = true) == true ||
+                    it.lastError?.contains("Approximate", ignoreCase = true) == true
+                ) {
+                    it.copy(lastError = null)
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
+    fun reportPermissionDenied(permState: LocationPermissionUiState) {
+        _uiState.update { it.copy(locationPermission = permState) }
+        val msg = permState.denialMessage
+            ?: "Location permission denied. Grant Precise Location in settings to enable GPS recovery."
+        stateHolder.update { it.copy(isRunning = false, lastError = msg) }
+        setMessage(msg)
+    }
+
+    fun reportPermissionWarning(warning: String?) {
+        if (!warning.isNullOrBlank()) {
+            stateHolder.update { it.copy(lastError = warning) }
+            setMessage(warning)
+        }
+    }
+
+    private fun ensureLocationPermissionOrReport(): Boolean {
+        if (LocationPermissionHelper.hasAnyLocationPermission(context)) {
+            return true
+        }
+        val permState = LocationPermissionHelper.checkCurrentUiState(
+            context,
+            previousPermanentlyDenied = _uiState.value.locationPermission.permanentlyDenied
+        )
+        reportPermissionDenied(permState)
+        return false
+    }
+
     fun grantConsentAndStartBeacon(retentionMode: RetentionMode, intervalSeconds: Int) {
+        if (!ensureLocationPermissionOrReport()) return
+
         consentManager.grantConsent(retentionMode, intervalSeconds)
         syncPrefsSnapshot()
         startServiceAction(LocationTrackerService.ACTION_START_TRACKING)
@@ -556,13 +604,13 @@ class EchoTraceViewModel @Inject constructor(
                     )
                 }.onSuccess {
                     refreshServerAndDevices()
-                    setMessage("Explicit consent active — Foreground Beacon Guard started.")
+                    setMessage("Explicit consent active — High-Accuracy Beacon Guard started.")
                 }.onFailure { err ->
                     setMessage("Local tracking started (server sync deferred: ${err.message}).")
                 }
             }
         } else {
-            setMessage("Local consent active — Foreground Beacon Guard started.")
+            setMessage("Local consent active — High-Accuracy Beacon Guard started.")
         }
     }
 
@@ -573,9 +621,15 @@ class EchoTraceViewModel @Inject constructor(
         setMessage("Consent revoked and foreground location sharing stopped.")
     }
 
-    fun sendManualCheckin() = startServiceAction(LocationTrackerService.ACTION_REQUEST_CHECKIN)
+    fun sendManualCheckin() {
+        if (!ensureLocationPermissionOrReport()) return
+        startServiceAction(LocationTrackerService.ACTION_REQUEST_CHECKIN)
+    }
 
-    fun triggerLastGaspSos() = startServiceAction(LocationTrackerService.ACTION_LAST_GASP_SOS)
+    fun triggerLastGaspSos() {
+        if (!ensureLocationPermissionOrReport()) return
+        startServiceAction(LocationTrackerService.ACTION_LAST_GASP_SOS)
+    }
 
     fun flushOfflineQueue() = startServiceAction(LocationTrackerService.ACTION_FLUSH_OFFLINE_QUEUE)
 

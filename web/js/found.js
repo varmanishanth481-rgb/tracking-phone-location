@@ -1,4 +1,5 @@
 import { readRouteToken, requestJsonOrStatic } from './api-client.js';
+import { requestHighAccuracyPosition } from './geolocation.js';
 
 const finderCode = readRouteToken('code', 'found');
 let attachedCoords = null;
@@ -9,6 +10,10 @@ function showError(msg) {
   const box = el('finderErrorBox');
   box.textContent = msg;
   box.classList.remove('hidden');
+}
+
+function clearError() {
+  el('finderErrorBox').classList.add('hidden');
 }
 
 async function loadFinderCard() {
@@ -27,30 +32,47 @@ async function loadFinderCard() {
   }
 }
 
-el('attachGpsBtn').addEventListener('click', () => {
-  if (!('geolocation' in navigator)) {
-    el('finderGpsStatus').textContent = 'Browser geolocation unavailable';
-    return;
+el('attachGpsBtn').addEventListener('click', async () => {
+  const btn = el('attachGpsBtn');
+  const statusEl = el('finderGpsStatus');
+  clearError();
+  btn.disabled = true;
+  statusEl.textContent = 'Acquiring high-accuracy GPS pin...';
+
+  try {
+    const res = await requestHighAccuracyPosition();
+    if (!res.ok) {
+      attachedCoords = null;
+      if (res.error.denied) {
+        statusEl.textContent =
+          res.error.kind === 'insecure_context'
+            ? 'HTTPS required for GPS — you can still submit a pickup note below.'
+            : 'Location permission denied — you can still submit a pickup note below, or allow Location and retry.';
+        btn.textContent = res.error.retryable ? 'Retry GPS Pin (Optional)' : 'Attach My Current GPS Pin (Optional)';
+      } else {
+        statusEl.textContent = `Could not get high-accuracy GPS (${res.error.message})`;
+        btn.textContent = 'Retry GPS Pin (Optional)';
+      }
+      return;
+    }
+
+    attachedCoords = {
+      lat: Number(res.coords.lat.toFixed(6)),
+      lng: Number(res.coords.lng.toFixed(6))
+    };
+    const accLabel = Number.isFinite(res.coords.accuracyMeters)
+      ? ` (±${Math.round(res.coords.accuracyMeters)}m)`
+      : '';
+    statusEl.textContent = `Pin attached: ${attachedCoords.lat}, ${attachedCoords.lng}${accLabel}`;
+    btn.textContent = 'Update GPS Pin (Optional)';
+  } finally {
+    btn.disabled = false;
   }
-  el('finderGpsStatus').textContent = 'Acquiring pickup GPS pin...';
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      attachedCoords = {
-        lat: Number(pos.coords.latitude.toFixed(6)),
-        lng: Number(pos.coords.longitude.toFixed(6))
-      };
-      el('finderGpsStatus').textContent = `Pin attached: ${attachedCoords.lat}, ${attachedCoords.lng}`;
-    },
-    (geoErr) => {
-      el('finderGpsStatus').textContent = `Could not get GPS (${geoErr.message})`;
-    },
-    { enableHighAccuracy: true, timeout: 10_000 }
-  );
 });
 
 el('finderForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  el('finderErrorBox').classList.add('hidden');
+  clearError();
   el('finderSuccessBox').classList.add('hidden');
   el('submitFinderBtn').disabled = true;
 
@@ -69,6 +91,7 @@ el('finderForm').addEventListener('submit', async (e) => {
     el('finderSuccessBox').classList.remove('hidden');
     el('finderForm').reset();
     attachedCoords = null;
+    el('attachGpsBtn').textContent = 'Attach My Current GPS Pin (Optional)';
     el('finderGpsStatus').textContent = 'No GPS attached';
   } catch (err) {
     showError(err.message);

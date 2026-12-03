@@ -79,6 +79,14 @@
           <div id="lastBeaconTime" style="font-size: 0.76rem; color: var(--text-muted);"></div>
         </div>
 
+        <div id="beaconPermissionBanner" class="alert-banner alert-offline hidden" role="alert">
+          <div>
+            <strong id="beaconPermissionTitle">Location Permission Required</strong>
+            <div id="beaconPermissionMessage" style="font-size: 0.8rem;"></div>
+          </div>
+          <button id="retryLocationBtn" class="btn btn-sm btn-primary" type="button">Retry Location</button>
+        </div>
+
         <div id="remoteCommandBanner" class="alert-banner alert-info hidden">
           <div>
             <strong id="remoteCommandTitle">Remote Command</strong>

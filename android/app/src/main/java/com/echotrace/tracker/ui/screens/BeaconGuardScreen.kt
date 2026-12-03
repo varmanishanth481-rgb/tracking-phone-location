@@ -37,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.echotrace.tracker.LocationAccessLevel
+import com.echotrace.tracker.LocationPermissionUiState
 import com.echotrace.tracker.RetentionMode
 import com.echotrace.tracker.ui.EchoTraceUiState
 import com.echotrace.tracker.ui.EchoTraceViewModel
@@ -52,8 +54,9 @@ import java.util.Date
 fun BeaconGuardScreen(
     state: EchoTraceUiState,
     viewModel: EchoTraceViewModel,
-    hasLocationPermission: Boolean,
-    onRequestPermissions: () -> Unit,
+    locationPermission: LocationPermissionUiState,
+    onRequestPermissions: ((() -> Unit)?) -> Unit,
+    onOpenAppSettings: () -> Unit,
     onOpenMaps: (Double, Double) -> Unit
 ) {
     val scroll = rememberScrollState()
@@ -75,10 +78,12 @@ fun BeaconGuardScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!hasLocationPermission) {
+        if (!locationPermission.hasPreciseLocation) {
+            val isBlocked = locationPermission.accessLevel == LocationAccessLevel.DENIED
+            val bannerColor = if (isBlocked && locationPermission.permanentlyDenied) EchoColors.Crimson else EchoColors.Amber
             Surface(
-                color = EchoColors.Amber.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, EchoColors.Amber.copy(alpha = 0.5f)),
+                color = bannerColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.55f)),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Column(
@@ -86,20 +91,49 @@ fun BeaconGuardScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "Location & Notification Permissions Required",
+                        text = when (locationPermission.accessLevel) {
+                            LocationAccessLevel.COARSE_ONLY -> "Precise GPS Location Recommended"
+                            LocationAccessLevel.DENIED -> if (locationPermission.permanentlyDenied) {
+                                "Location Permission Blocked in Settings"
+                            } else {
+                                "Precise Location & Notification Permissions Required"
+                            }
+                            LocationAccessLevel.PRECISE_GRANTED -> ""
+                        },
                         fontWeight = FontWeight.Bold,
-                        color = EchoColors.Amber
+                        color = bannerColor
                     )
                     Text(
-                        "EchoTrace only accesses GPS after your explicit consent and runtime permission.",
+                        text = locationPermission.denialMessage
+                            ?: "EchoTrace only accesses GPS after your explicit consent and runtime permission.",
                         style = MaterialTheme.typography.bodySmall,
                         color = EchoColors.TextPrimary
                     )
-                    Button(
-                        onClick = onRequestPermissions,
-                        colors = ButtonDefaults.buttonColors(containerColor = EchoColors.Amber)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Grant Android Permissions", color = EchoColors.BgCanvas, fontWeight = FontWeight.Bold)
+                        if (!locationPermission.permanentlyDenied) {
+                            Button(
+                                onClick = { onRequestPermissions(null) },
+                                colors = ButtonDefaults.buttonColors(containerColor = bannerColor)
+                            ) {
+                                Text(
+                                    text = if (locationPermission.accessLevel == LocationAccessLevel.COARSE_ONLY) {
+                                        "Enable Precise GPS"
+                                    } else {
+                                        "Grant Android Permissions"
+                                    },
+                                    color = EchoColors.BgCanvas,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        if (locationPermission.permanentlyDenied || locationPermission.accessLevel == LocationAccessLevel.COARSE_ONLY) {
+                            OutlinedButton(onClick = onOpenAppSettings) {
+                                Text("Open App Settings", color = EchoColors.TextPrimary)
+                            }
+                        }
                     }
                 }
             }
@@ -307,8 +341,13 @@ fun BeaconGuardScreen(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        if (!hasLocationPermission) onRequestPermissions()
-                        viewModel.grantConsentAndStartBeacon(selectedRetention, selectedInterval)
+                        if (!locationPermission.hasAnyLocation) {
+                            onRequestPermissions {
+                                viewModel.grantConsentAndStartBeacon(selectedRetention, selectedInterval)
+                            }
+                        } else {
+                            viewModel.grantConsentAndStartBeacon(selectedRetention, selectedInterval)
+                        }
                     },
                     enabled = consentChecked,
                     colors = ButtonDefaults.buttonColors(containerColor = EchoColors.Emerald)
@@ -353,8 +392,11 @@ fun BeaconGuardScreen(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        if (!hasLocationPermission) onRequestPermissions()
-                        viewModel.sendManualCheckin()
+                        if (!locationPermission.hasAnyLocation) {
+                            onRequestPermissions { viewModel.sendManualCheckin() }
+                        } else {
+                            viewModel.sendManualCheckin()
+                        }
                     },
                     enabled = state.consentAccepted
                 ) {
@@ -362,8 +404,11 @@ fun BeaconGuardScreen(
                 }
                 Button(
                     onClick = {
-                        if (!hasLocationPermission) onRequestPermissions()
-                        viewModel.triggerLastGaspSos()
+                        if (!locationPermission.hasAnyLocation) {
+                            onRequestPermissions { viewModel.triggerLastGaspSos() }
+                        } else {
+                            viewModel.triggerLastGaspSos()
+                        }
                     },
                     enabled = state.consentAccepted,
                     colors = ButtonDefaults.buttonColors(containerColor = EchoColors.Crimson)

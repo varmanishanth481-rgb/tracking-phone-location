@@ -427,7 +427,7 @@
           <pre class="code-block">// Included in android/app/src/main/java/com/echotrace/tracker/LocationTrackerService.kt
 // 1. Verifies ConsentManager.hasExplicitConsent() before starting updates.
 // 2. Runs startForeground(...) with visible non-dismissible recovery notification + Stop button.
-// 3. Uses Priority.PRIORITY_BALANCED_POWER_ACCURACY every 5 minutes (5 * 60_000L), or 30s SOS mode.
+// 3. Uses Priority.PRIORITY_HIGH_ACCURACY with waitForAccurateLocation(true) at configured interval or 30s SOS mode.
 // 4. Reverse-geocodes coordinates via Android Geocoder + tags BatteryManager %.
 // 5. Streams live updates & WebSocket commands to EchoTrace Server + optional Firestore sync.</pre>
         </div>

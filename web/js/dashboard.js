@@ -11,6 +11,7 @@ import {
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
 import { generateQrSvgString } from './qr.js';
+import { safeLocalStorage } from './safe-storage.js';
 import { STATIC_STORAGE_KEY, createStaticBackend } from './static-preview.js';
 
 const el = (id) => document.getElementById(id);
@@ -1150,7 +1151,16 @@ async function refreshEngineMetrics() {
 }
 
 function renderChecklist() {
-  const saved = JSON.parse(localStorage.getItem('echotrace_android_checklist') || '{}');
+  let saved = {};
+  try {
+    const raw = safeLocalStorage.getItem('echotrace_android_checklist');
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      saved = parsed;
+    }
+  } catch {
+    saved = {};
+  }
   const container = el('readinessChecklist');
   container.replaceChildren();
   let completed = 0;
@@ -1165,7 +1175,11 @@ function renderChecklist() {
     cb.checked = Boolean(saved[step.id]);
     cb.addEventListener('change', () => {
       saved[step.id] = cb.checked;
-      localStorage.setItem('echotrace_android_checklist', JSON.stringify(saved));
+      try {
+        safeLocalStorage.setItem('echotrace_android_checklist', JSON.stringify(saved));
+      } catch {
+        // Ignore storage write errors.
+      }
       renderChecklist();
     });
 
@@ -1779,8 +1793,18 @@ el('openAuthGateBtn').addEventListener('click', () => {
     const current = getApiBase();
     const next = window.prompt('Enter EchoTrace backend server URL (e.g. https://your-server.example.com), or leave blank for Static Preview:', current);
     if (next === null) return;
-    setApiBase(next);
-    window.location.reload();
+    const normalized = setApiBase(next);
+    if (safeLocalStorage.isMemoryFallback()) {
+      const nextUrl = new URL(window.location.href);
+      if (normalized) {
+        nextUrl.searchParams.set('api', normalized);
+      } else {
+        nextUrl.searchParams.delete('api');
+      }
+      window.location.href = nextUrl.toString();
+    } else {
+      window.location.reload();
+    }
     return;
   }
   showAuthGate({
@@ -1953,12 +1977,16 @@ async function activateStaticMode() {
   await loadOwnerWorkspace();
   window.addEventListener('storage', async (evt) => {
     if (evt.key !== STATIC_STORAGE_KEY || !staticBackend) return;
-    const devRes = await staticBackend.request('/api/owner/devices');
-    devices = devRes.devices || [];
-    if (!devices.some((d) => d.id === selectedDeviceId)) {
-      selectedDeviceId = devices[0]?.id || null;
+    try {
+      const devRes = await staticBackend.request('/api/owner/devices');
+      devices = devRes.devices || [];
+      if (!devices.some((d) => d.id === selectedDeviceId)) {
+        selectedDeviceId = devices[0]?.id || null;
+      }
+      renderAll();
+    } catch {
+      // Ignore transient storage sync errors.
     }
-    renderAll();
   });
   showToast('Static GitHub Pages Mode active — interactive demo vault loaded.');
 }

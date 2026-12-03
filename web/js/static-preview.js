@@ -1,3 +1,5 @@
+import { createSafeStorage } from './safe-storage.js';
+
 export const STATIC_STORAGE_KEY = 'echotrace_static_vault_v1';
 const STORAGE_KEY = STATIC_STORAGE_KEY;
 
@@ -225,10 +227,10 @@ function buildExportPayload(device, format) {
   };
 }
 
-export function createStaticBackend() {
+export function createStaticBackend({ storage = createSafeStorage('localStorage') } = {}) {
   const loadState = () => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = storage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed?.devices)) return parsed;
@@ -243,7 +245,7 @@ export function createStaticBackend() {
 
   const persist = () => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      storage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // Ignore storage quota errors.
     }
@@ -298,7 +300,9 @@ export function createStaticBackend() {
       const totalShares = state.devices.reduce((acc, d) => acc + (d.emergencyShares?.length || 0), 0);
       return {
         database: {
-          engine: 'browser-localStorage',
+          engine: typeof storage.isMemoryFallback === 'function' && storage.isMemoryFallback()
+            ? 'in-memory'
+            : 'browser-localStorage',
           journalMode: 'static-preview',
           dbSizeBytes: JSON.stringify(state).length,
           counts: { locationPoints: totalPts, geofences: totalGf, emergencyShares: totalShares }
@@ -725,8 +729,15 @@ export function createStaticBackend() {
       const dev = state.devices.find((d) => d.finderCode === code);
       if (!dev) throw new Error('Invalid or expired recovery card.');
       const reportId = `rep_${Date.now().toString(36)}`;
-      const lat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : null;
-      const lng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : null;
+      const hasCoords =
+        body.lat !== undefined &&
+        body.lat !== null &&
+        body.lat !== '' &&
+        body.lng !== undefined &&
+        body.lng !== null &&
+        body.lng !== '';
+      const lat = hasCoords && Number.isFinite(Number(body.lat)) ? Number(body.lat) : null;
+      const lng = hasCoords && Number.isFinite(Number(body.lng)) ? Number(body.lng) : null;
       dev.finderReports.unshift({
         id: reportId,
         ts: new Date().toISOString(),

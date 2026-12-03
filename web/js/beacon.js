@@ -3,16 +3,26 @@ import {
   isUsingStaticFallback,
   requestJsonOrStatic
 } from './api-client.js';
+import {
+  isSecureGeolocationContext,
+  observeGeolocationPermissionChange,
+  requestHighAccuracyPosition,
+  shouldAcceptFixUpdate,
+  startHighAccuracyWatch
+} from './geolocation.js';
 import { STATIC_STORAGE_KEY } from './static-preview.js';
 
 const params = new URLSearchParams(window.location.search);
 let deviceId = params.get('id') || '';
 let beaconToken = params.get('token') || '';
 let deviceInfo = null;
-let watchId = null;
+let geoWatchHandle = null;
+let permissionObserver = null;
+let watchGeneration = 0;
 let commandPollTimer = null;
 let beaconWs = null;
 let lastPingAtMs = 0;
+let lastPingAccuracyMeters = null;
 let sosSentForLowBattery = false;
 let currentBatteryPct = null;
 let currentIsCharging = null;
@@ -28,6 +38,30 @@ function showError(msg) {
 
 function clearError() {
   el('beaconErrorBox').classList.add('hidden');
+}
+
+function showPermissionDenied(error) {
+  const banner = el('beaconPermissionBanner');
+  if (banner) {
+    el('beaconPermissionTitle').textContent = error.title || 'Location Permission Required';
+    el('beaconPermissionMessage').textContent = error.message;
+    const retryBtn = el('retryLocationBtn');
+    if (retryBtn) {
+      retryBtn.classList.toggle('hidden', error.retryable === false);
+    }
+    banner.classList.remove('hidden');
+  }
+  if (!lastPingAtMs) {
+    el('lastBeaconCoords').textContent = error.title || 'Location permission blocked';
+    el('lastBeaconTime').textContent = error.retryable === false
+      ? 'Open this beacon over HTTPS or localhost.'
+      : 'Allow Location permission in browser settings and tap Retry Location.';
+  }
+  showError(error.message);
+}
+
+function clearPermissionDenied() {
+  el('beaconPermissionBanner')?.classList.add('hidden');
 }
 
 function setStatusBadge(status) {
@@ -100,7 +134,7 @@ async function processPendingCommands(commands) {
       banner.className = 'alert-banner alert-emerald';
       banner.classList.remove('hidden');
     } else if (cmd.commandType === 'request_checkin') {
-      transmitSingleFix('manual_checkin', true);
+      transmitSingleFix('manual_checkin');
     }
 
     if (beaconWs && beaconWs.readyState === WebSocket.OPEN) {
@@ -166,7 +200,7 @@ async function refreshBattery() {
         !sosSentForLowBattery
       ) {
         sosSentForLowBattery = true;
-        await transmitSingleFix('last_gasp_sos', true);
+        await transmitSingleFix('last_gasp_sos');
       } else if (currentBatteryPct > 15 || currentIsCharging) {
         sosSentForLowBattery = false;
       }
@@ -180,14 +214,15 @@ async function refreshBattery() {
   }
 }
 
-async function sendCoordinates(pos, eventType = 'heartbeat') {
+async function sendCoordinates(coords, eventType = 'heartbeat') {
   clearError();
+  clearPermissionDenied();
   const payload = {
-    lat: pos.coords.latitude,
-    lng: pos.coords.longitude,
-    accuracyMeters: pos.coords.accuracy,
-    speedMps: Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0 ? pos.coords.speed : null,
-    headingDeg: Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0 ? pos.coords.heading : null,
+    lat: coords.lat,
+    lng: coords.lng,
+    accuracyMeters: coords.accuracyMeters,
+    speedMps: coords.speedMps,
+    headingDeg: coords.headingDeg,
     batteryPct: currentBatteryPct,
     isCharging: currentIsCharging,
     source: 'web-beacon',
@@ -200,6 +235,7 @@ async function sendCoordinates(pos, eventType = 'heartbeat') {
   });
 
   lastPingAtMs = Date.now();
+  lastPingAccuracyMeters = payload.accuracyMeters;
   setStatusBadge(result.status);
   el('lastBeaconCoords').textContent = `${payload.lat.toFixed(5)}, ${payload.lng.toFixed(5)} (±${Math.round(payload.accuracyMeters || 0)}m)`;
   el('lastBeaconAddress').textContent = result.address?.formattedAddress || 'Reverse-geocoded point saved';
@@ -208,57 +244,42 @@ async function sendCoordinates(pos, eventType = 'heartbeat') {
   await processPendingCommands(result.pendingCommands);
 }
 
-function transmitSingleFix(eventType = 'manual_checkin', highAccuracy = true) {
-  return new Promise((resolve) => {
-    if (!('geolocation' in navigator)) {
-      showError('Geolocation API is not available in this browser.');
-      resolve();
-      return;
+async function transmitSingleFix(eventType = 'manual_checkin') {
+  const res = await requestHighAccuracyPosition();
+  if (!res.ok) {
+    if (res.error.denied) {
+      showPermissionDenied(res.error);
+    } else {
+      showError(res.error.message);
     }
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          await sendCoordinates(pos, eventType);
-        } catch (err) {
-          showError(err.message);
-        }
-        resolve();
-      },
-      (geoErr) => {
-        showError(`GPS unavailable (${geoErr.message}). Enable browser location permission.`);
-        resolve();
-      },
-      { enableHighAccuracy: highAccuracy, timeout: 10_000, maximumAge: 15_000 }
-    );
-  });
-}
-
-function startLocationWatch() {
-  stopLocationWatch();
-  connectBeaconWebSocket();
-
-  if (!('geolocation' in navigator)) {
-    showError('Geolocation is unsupported in this browser.');
-    return;
+    return res;
   }
 
-  transmitSingleFix('manual_checkin', false);
+  try {
+    await sendCoordinates(res.coords, eventType);
+    return res;
+  } catch (err) {
+    showError(err.message);
+    return { ok: false, error: { kind: 'api_error', denied: false, message: err.message } };
+  }
+}
 
-  watchId = navigator.geolocation.watchPosition(
-    async (pos) => {
-      const minIntervalMs = overrideIntervalMs || Math.max((deviceInfo?.consent?.intervalSeconds || 300) * 1000, 30_000);
-      if (Date.now() - lastPingAtMs < minIntervalMs) return;
-      try {
-        await sendCoordinates(pos, overrideIntervalMs ? 'last_gasp_sos' : 'heartbeat');
-      } catch (err) {
-        showError(err.message);
-      }
-    },
-    (geoErr) => {
-      showError(`Location watch warning: ${geoErr.message}`);
-    },
-    { enableHighAccuracy: false, maximumAge: 60_000, timeout: 20_000 }
-  );
+function clearLocationWatchOnly() {
+  if (geoWatchHandle) {
+    geoWatchHandle.stop();
+    geoWatchHandle = null;
+  }
+  if (permissionObserver) {
+    permissionObserver.stop();
+    permissionObserver = null;
+  }
+}
+
+async function startLocationWatch() {
+  const generation = ++watchGeneration;
+  stopLocationWatch();
+  watchGeneration = generation;
+  connectBeaconWebSocket();
 
   commandPollTimer = setInterval(async () => {
     if (beaconWs && beaconWs.readyState === WebSocket.OPEN) return;
@@ -269,14 +290,80 @@ function startLocationWatch() {
       // Ignore transient poll errors.
     }
   }, 15_000);
+
+  const initialRes = await transmitSingleFix('manual_checkin');
+  if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
+
+  if (!initialRes.ok && initialRes.error?.denied) {
+    permissionObserver = await observeGeolocationPermissionChange((nextState) => {
+      if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
+      if (nextState === 'granted') {
+        clearPermissionDenied();
+        clearError();
+        startLocationWatch();
+      }
+    });
+    if (generation !== watchGeneration) {
+      permissionObserver?.stop();
+      permissionObserver = null;
+    }
+    return;
+  }
+
+  const handle = await startHighAccuracyWatch({
+    onPosition: async (_pos, coords) => {
+      if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
+      const minIntervalMs = overrideIntervalMs || Math.max((deviceInfo?.consent?.intervalSeconds || 300) * 1000, 30_000);
+      const shouldSend = shouldAcceptFixUpdate({
+        lastSentAtMs: lastPingAtMs,
+        lastAccuracyMeters: lastPingAccuracyMeters,
+        nextAccuracyMeters: coords.accuracyMeters,
+        nowMs: Date.now(),
+        minIntervalMs
+      });
+      if (!shouldSend) return;
+      try {
+        await sendCoordinates(coords, overrideIntervalMs ? 'last_gasp_sos' : 'heartbeat');
+      } catch (err) {
+        showError(err.message);
+      }
+    },
+    onError: (geoError) => {
+      if (generation !== watchGeneration) return;
+      if (geoError.denied) {
+        showPermissionDenied(geoError);
+      } else {
+        showError(`Location watch warning: ${geoError.message}`);
+      }
+    },
+    onPermissionChange: (nextState) => {
+      if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
+      if (nextState === 'denied') {
+        showPermissionDenied({
+          title: 'Location Permission Denied',
+          message: 'Location access was revoked in browser settings. Allow Location permission and tap Retry Location.',
+          denied: true,
+          retryable: true
+        });
+      } else if (nextState === 'granted') {
+        clearPermissionDenied();
+        clearError();
+        startLocationWatch();
+      }
+    }
+  });
+
+  if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) {
+    handle.stop();
+    return;
+  }
+  geoWatchHandle = handle;
 }
 
 function stopLocationWatch() {
+  watchGeneration += 1;
   disconnectBeaconWebSocket();
-  if (watchId !== null && 'geolocation' in navigator) {
-    navigator.geolocation.clearWatch(watchId);
-    watchId = null;
-  }
+  clearLocationWatchOnly();
   if (commandPollTimer) {
     clearInterval(commandPollTimer);
     commandPollTimer = null;
@@ -297,6 +384,7 @@ function renderBeaconView() {
     startLocationWatch();
   } else {
     stopLocationWatch();
+    clearPermissionDenied();
     el('consentSection').classList.remove('hidden');
     el('activeControlsSection').classList.add('hidden');
   }
@@ -304,7 +392,7 @@ function renderBeaconView() {
 
 async function connectDevice() {
   clearError();
-  if (!window.isSecureContext) {
+  if (!isSecureGeolocationContext()) {
     showError('Heads up: Mobile browsers require HTTPS (or localhost) to allow Geolocation API access. For phone testing over Wi-Fi, expose this port via HTTPS.');
   }
   if (!deviceId || !beaconToken) {
@@ -349,14 +437,20 @@ el('acceptConsentBtn').addEventListener('click', async () => {
   }
 });
 
-el('sendPingNowBtn').addEventListener('click', () => transmitSingleFix('manual_checkin', true));
+el('sendPingNowBtn').addEventListener('click', () => transmitSingleFix('manual_checkin'));
 el('simulateLowBatteryBtn').addEventListener('click', () => {
   if (currentBatteryPct === null) currentBatteryPct = 5;
-  transmitSingleFix('last_gasp_sos', true);
+  transmitSingleFix('last_gasp_sos');
+});
+el('retryLocationBtn')?.addEventListener('click', () => {
+  clearError();
+  clearPermissionDenied();
+  startLocationWatch();
 });
 
 el('revokeStopBtn').addEventListener('click', async () => {
   clearError();
+  clearPermissionDenied();
   stopLocationWatch();
   try {
     const res = await apiFetch(`/api/beacon/${encodeURIComponent(deviceId)}/consent`, {
