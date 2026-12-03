@@ -1,4 +1,5 @@
-const STORAGE_KEY = 'echotrace_static_vault_v1';
+export const STATIC_STORAGE_KEY = 'echotrace_static_vault_v1';
+const STORAGE_KEY = STATIC_STORAGE_KEY;
 
 function destinationPoint(lat, lng, bearingDeg, distanceMeters) {
   const R = 6_371_000;
@@ -225,19 +226,20 @@ function buildExportPayload(device, format) {
 }
 
 export function createStaticBackend() {
-  let state = null;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.devices)) state = parsed;
+  const loadState = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.devices)) return parsed;
+      }
+    } catch {
+      // Ignore storage read errors.
     }
-  } catch {
-    state = null;
-  }
-  if (!state) {
-    state = { devices: [buildSeedDevice()] };
-  }
+    return { devices: [buildSeedDevice()] };
+  };
+
+  let state = loadState();
 
   const persist = () => {
     try {
@@ -253,9 +255,33 @@ export function createStaticBackend() {
     return dev;
   };
 
+  const verifyBeacon = (id, headers = {}) => {
+    const dev = findDevice(id);
+    const token = headers['x-beacon-token'] || headers['X-Beacon-Token'] || '';
+    if (!token || token !== dev.beaconToken) {
+      throw new Error('Invalid or rotated beacon token.');
+    }
+    return dev;
+  };
+
+  const findShare = (shareToken) => {
+    for (const dev of state.devices) {
+      const share = (dev.emergencyShares || []).find((s) => s.token === shareToken);
+      if (share) {
+        if (share.expiresAt && Date.parse(share.expiresAt) < Date.now()) {
+          throw new Error('This emergency share link has expired.');
+        }
+        return { dev, share };
+      }
+    }
+    throw new Error('Emergency share link not found or revoked.');
+  };
+
   async function request(apiPath, options = {}) {
+    state = loadState();
     const method = (options.method || 'GET').toUpperCase();
     const body = options.body ? JSON.parse(options.body) : {};
+    const headers = options.headers || {};
     const cleanPath = apiPath.split('?')[0];
 
     if (cleanPath === '/api/owner/devices' && method === 'GET') {
@@ -535,6 +561,7 @@ export function createStaticBackend() {
         token: `shr_${Math.random().toString(36).slice(2, 12)}`,
         label: body.label || 'Trusted Contact',
         pinProtected: Boolean(body.pin),
+        pin: body.pin ? String(body.pin) : null,
         viewCount: 0,
         expiresAt: new Date(Date.now() + ttlHours * 3_600_000).toISOString()
       });
@@ -586,6 +613,174 @@ export function createStaticBackend() {
       dev.finderReports = [];
       persist();
       return { device: dev };
+    }
+
+    /* ---------- Beacon Endpoints (Static Preview) ---------- */
+    const beaconInfoMatch = cleanPath.match(/^\/api\/beacon\/([^/]+)\/info$/);
+    if (beaconInfoMatch && method === 'GET') {
+      const dev = verifyBeacon(decodeURIComponent(beaconInfoMatch[1]), headers);
+      return {
+        id: dev.id,
+        name: dev.name,
+        platform: dev.platform,
+        retentionMode: dev.retentionMode,
+        status: dev.status,
+        consent: dev.consent
+      };
+    }
+
+    const beaconConsentMatch = cleanPath.match(/^\/api\/beacon\/([^/]+)\/consent$/);
+    if (beaconConsentMatch && method === 'POST') {
+      const dev = verifyBeacon(decodeURIComponent(beaconConsentMatch[1]), headers);
+      const accepted = Boolean(body.accepted);
+      dev.consent.accepted = accepted;
+      if (accepted) {
+        dev.consent.acceptedAt = new Date().toISOString();
+        dev.status = dev.lastLocation ? 'online' : 'awaiting_consent';
+      } else {
+        dev.consent.revokedAt = new Date().toISOString();
+        dev.status = 'awaiting_consent';
+      }
+      appendAudit(dev, accepted ? 'BEACON_CONSENT_ACCEPTED' : 'BEACON_CONSENT_REVOKED', 'Updated via Web Beacon.');
+      persist();
+      return { consent: dev.consent, status: dev.status };
+    }
+
+    const beaconPingMatch = cleanPath.match(/^\/api\/beacon\/([^/]+)\/ping$/);
+    if (beaconPingMatch && method === 'POST') {
+      const dev = verifyBeacon(decodeURIComponent(beaconPingMatch[1]), headers);
+      if (!dev.consent?.accepted) {
+        throw new Error('Explicit consent required before sending location pings.');
+      }
+      const lat = Number(body.lat);
+      const lng = Number(body.lng);
+      const ts = new Date().toISOString();
+      const eventType = body.eventType || 'heartbeat';
+      const fix = {
+        lat,
+        lng,
+        accuracyMeters: Number.isFinite(Number(body.accuracyMeters)) ? Number(body.accuracyMeters) : 15,
+        batteryPct: body.batteryPct ?? null,
+        isCharging: body.isCharging ?? null,
+        speedMps: body.speedMps ?? null,
+        headingDeg: body.headingDeg ?? null,
+        eventType,
+        source: body.source || 'web-beacon',
+        ts,
+        address: makeAddress(lat, lng, eventType === 'last_gasp_sos' ? 'Web Beacon SOS Pin' : 'Web Beacon Fix')
+      };
+      dev.lastLocation = fix;
+      dev.trail = dev.retentionMode === 'current_only' ? [fix] : [...(dev.trail || []), fix];
+      dev.status = eventType === 'last_gasp_sos' ? 'low_battery_sos' : 'online';
+      updateGeofencesState(dev);
+
+      const pendingCommands = (dev.commands || []).filter((c) => c.status === 'queued' || c.status === 'queued_static_preview');
+      for (const cmd of pendingCommands) cmd.status = 'delivered';
+
+      appendAudit(dev, 'BEACON_PING', `Received ${eventType} fix from web beacon.`);
+      persist();
+      return { ts, status: dev.status, address: fix.address, pendingCommands };
+    }
+
+    const beaconCommandsMatch = cleanPath.match(/^\/api\/beacon\/([^/]+)\/commands$/);
+    if (beaconCommandsMatch && method === 'GET') {
+      const dev = verifyBeacon(decodeURIComponent(beaconCommandsMatch[1]), headers);
+      const pendingCommands = (dev.commands || []).filter((c) => c.status === 'queued' || c.status === 'queued_static_preview');
+      for (const cmd of pendingCommands) cmd.status = 'delivered';
+      if (pendingCommands.length) persist();
+      return { pendingCommands };
+    }
+
+    const beaconAckMatch = cleanPath.match(/^\/api\/beacon\/([^/]+)\/commands\/([^/]+)\/ack$/);
+    if (beaconAckMatch && method === 'POST') {
+      const dev = verifyBeacon(decodeURIComponent(beaconAckMatch[1]), headers);
+      const commandId = decodeURIComponent(beaconAckMatch[2]);
+      const cmd = (dev.commands || []).find((c) => c.id === commandId);
+      const ackedAt = new Date().toISOString();
+      if (cmd) {
+        cmd.status = 'acked';
+        cmd.ackedAt = ackedAt;
+        cmd.ackNote = body.note || 'ACKed in static preview';
+        persist();
+      }
+      return { acked: true, commandId, ackedAt };
+    }
+
+    /* ---------- Good Samaritan Finder Endpoints (Static Preview) ---------- */
+    const finderInfoMatch = cleanPath.match(/^\/api\/finder\/([^/]+)$/);
+    if (finderInfoMatch && method === 'GET') {
+      const code = decodeURIComponent(finderInfoMatch[1]);
+      const dev = state.devices.find((d) => d.finderCode === code);
+      if (!dev) throw new Error('Invalid or expired recovery card.');
+      return {
+        deviceLabel: dev.name,
+        platform: dev.platform,
+        ownerReturnNote: dev.ownerReturnNote
+      };
+    }
+
+    const finderReportMatch = cleanPath.match(/^\/api\/finder\/([^/]+)\/report$/);
+    if (finderReportMatch && method === 'POST') {
+      const code = decodeURIComponent(finderReportMatch[1]);
+      const dev = state.devices.find((d) => d.finderCode === code);
+      if (!dev) throw new Error('Invalid or expired recovery card.');
+      const reportId = `rep_${Date.now().toString(36)}`;
+      const lat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : null;
+      const lng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : null;
+      dev.finderReports.unshift({
+        id: reportId,
+        ts: new Date().toISOString(),
+        finderNote: String(body.finderNote || '').trim(),
+        contactHint: String(body.contactHint || '').trim() || null,
+        lat,
+        lng,
+        address: lat !== null && lng !== null ? makeAddress(lat, lng, 'Good Samaritan Drop-Off Pin') : null
+      });
+      appendAudit(dev, 'FINDER_REPORT', 'Received Good Samaritan drop-off report.');
+      persist();
+      return { reportId, deviceLabel: dev.name };
+    }
+
+    /* ---------- Emergency Responder Watch Endpoints (Static Preview) ---------- */
+    const watchInfoMatch = cleanPath.match(/^\/api\/watch\/([^/]+)$/);
+    if (watchInfoMatch && method === 'GET') {
+      const token = decodeURIComponent(watchInfoMatch[1]);
+      const { dev, share } = findShare(token);
+      const unlockHeader = headers['x-watch-unlock'] || headers['X-Watch-Unlock'] || '';
+      const unlocked = !share.pin || unlockHeader === `static_unlock_${share.token}`;
+      share.viewCount = (share.viewCount || 0) + 1;
+      persist();
+      if (!unlocked) {
+        return {
+          locked: true,
+          shareLabel: share.label,
+          deviceLabel: dev.name,
+          platform: dev.platform,
+          expiresAt: share.expiresAt
+        };
+      }
+      return {
+        locked: false,
+        shareLabel: share.label,
+        expiresAt: share.expiresAt,
+        device: dev
+      };
+    }
+
+    const watchUnlockMatch = cleanPath.match(/^\/api\/watch\/([^/]+)\/unlock$/);
+    if (watchUnlockMatch && method === 'POST') {
+      const token = decodeURIComponent(watchUnlockMatch[1]);
+      const { dev, share } = findShare(token);
+      if (share.pin && String(body.pin || '') !== String(share.pin)) {
+        throw new Error('Incorrect Emergency Responder PIN.');
+      }
+      return {
+        locked: false,
+        shareLabel: share.label,
+        expiresAt: share.expiresAt,
+        unlockToken: `static_unlock_${share.token}`,
+        device: dev
+      };
     }
 
     throw new Error('Action requires a live EchoTrace server backend.');

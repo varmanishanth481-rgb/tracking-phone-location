@@ -1,4 +1,10 @@
-import { buildApiUrl, buildWsUrl, isNonJsonStaticResponse, readRouteToken } from './api-client.js';
+import {
+  buildWsUrl,
+  isUsingStaticFallback,
+  readRouteToken,
+  requestJsonOrStatic
+} from './api-client.js';
+import { STATIC_STORAGE_KEY } from './static-preview.js';
 
 const shareToken = readRouteToken('token', 'watch');
 let unlockToken = '';
@@ -78,6 +84,7 @@ function renderSharePayload(data) {
 }
 
 function connectWatchWs() {
+  if (isUsingStaticFallback()) return;
   if (watchWs) return;
   const wsUrl = buildWsUrl(`/ws/watch?token=${encodeURIComponent(shareToken)}`);
   watchWs = new WebSocket(wsUrl);
@@ -105,12 +112,7 @@ async function loadWatch() {
   }
   try {
     const headers = unlockToken ? { 'x-watch-unlock': unlockToken } : {};
-    const res = await fetch(buildApiUrl(`/api/watch/${encodeURIComponent(shareToken)}`), { headers });
-    if (isNonJsonStaticResponse(res)) {
-      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server) to view live responder shares.');
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const data = await requestJsonOrStatic(`/api/watch/${encodeURIComponent(shareToken)}`, { headers });
     renderSharePayload(data);
   } catch (err) {
     el('watchLoadingCard').textContent = err.message;
@@ -121,21 +123,22 @@ el('watchPinForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   el('watchPinError').classList.add('hidden');
   try {
-    const res = await fetch(buildApiUrl(`/api/watch/${encodeURIComponent(shareToken)}/unlock`), {
+    const data = await requestJsonOrStatic(`/api/watch/${encodeURIComponent(shareToken)}/unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin: el('watchPinInput').value })
     });
-    if (isNonJsonStaticResponse(res)) {
-      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server).');
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Unlock failed.');
     unlockToken = data.unlockToken || '';
     renderSharePayload(data);
   } catch (err) {
     el('watchPinError').textContent = err.message;
     el('watchPinError').classList.remove('hidden');
+  }
+});
+
+window.addEventListener('storage', (evt) => {
+  if (evt.key === STATIC_STORAGE_KEY && isUsingStaticFallback() && shareToken) {
+    loadWatch();
   }
 });
 

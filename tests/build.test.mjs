@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { buildFrontend, minifyCss, stripJsComments } from '../scripts/build.mjs';
 import { createAppServer } from '../server/app.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
+import { createStaticBackend } from '../web/js/static-preview.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -104,7 +105,8 @@ test('buildFrontend compiles frontend into a standalone static directory for Git
       webDir: outDir,
       dataDir: dbTmp,
       enableWatchdog: false,
-      geocodeOptions: { offlineOnly: true }
+      geocodeOptions: { offlineOnly: true },
+      corsOrigins: ['https://varmanishanth481-rgb.github.io']
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
@@ -118,6 +120,13 @@ test('buildFrontend compiles frontend into a standalone static directory for Git
       assert.equal(resNestedFoundCss.status, 200);
       const resFoundPage = await fetch(`${base}/found/demo123`);
       assert.equal(resFoundPage.status, 200);
+
+      const resPreflight = await fetch(`${base}/api/auth/me`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://varmanishanth481-rgb.github.io' }
+      });
+      assert.equal(resPreflight.status, 204);
+      assert.equal(resPreflight.headers.get('access-control-allow-origin'), 'https://varmanishanth481-rgb.github.io');
     } finally {
       await closeAll();
       store.db.close();
@@ -125,5 +134,83 @@ test('buildFrontend compiles frontend into a standalone static directory for Git
     }
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('buildFrontend injects configured live API base URL into all compiled pages', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'echotrace-apibase-'));
+  const outDir = path.join(tmpRoot, 'dist');
+  try {
+    const manifest = await buildFrontend({
+      outDir,
+      basePath: '/tracking-phone-location',
+      apiBase: 'https://api.echotrace.example.com/'
+    });
+    assert.equal(manifest.apiBase, 'https://api.echotrace.example.com');
+    assert.equal(manifest.mode, 'remote-api');
+
+    for (const page of ['index.html', 'beacon.html', 'found/index.html', 'watch/index.html']) {
+      const html = await fs.readFile(path.join(outDir, page), 'utf8');
+      assert.ok(html.includes('<meta name="echotrace-api-base" content="https://api.echotrace.example.com" />'));
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createStaticBackend serves owner, beacon, finder, and watch endpoints offline', async () => {
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k)
+  };
+  try {
+    const backend = createStaticBackend();
+    const { devices } = await backend.request('/api/owner/devices');
+    assert.equal(devices.length, 1);
+    const dev = devices[0];
+
+    const beaconInfo = await backend.request(`/api/beacon/${dev.id}/info`, {
+      headers: { 'x-beacon-token': dev.beaconToken }
+    });
+    assert.equal(beaconInfo.id, dev.id);
+
+    await backend.request(`/api/owner/devices/${dev.id}/commands`, {
+      method: 'POST',
+      body: JSON.stringify({ commandType: 'ring', message: 'Find me' })
+    });
+    const pingRes = await backend.request(`/api/beacon/${dev.id}/ping`, {
+      method: 'POST',
+      headers: { 'x-beacon-token': dev.beaconToken },
+      body: JSON.stringify({ lat: 17.445, lng: 78.377, accuracyMeters: 10, batteryPct: 55 })
+    });
+    assert.equal(pingRes.status, 'online');
+    assert.equal(pingRes.pendingCommands.length, 1);
+    assert.equal(pingRes.pendingCommands[0].commandType, 'ring');
+
+    const finderInfo = await backend.request(`/api/finder/${dev.finderCode}`);
+    assert.equal(finderInfo.deviceLabel, dev.name);
+    const report = await backend.request(`/api/finder/${dev.finderCode}/report`, {
+      method: 'POST',
+      body: JSON.stringify({ finderNote: 'At lobby desk', lat: 17.4451, lng: 78.3772 })
+    });
+    assert.ok(report.reportId);
+
+    const shareRes = await backend.request(`/api/owner/devices/${dev.id}/shares`, {
+      method: 'POST',
+      body: JSON.stringify({ label: 'Partner', ttlHours: 4, pin: '4321' })
+    });
+    const shareToken = shareRes.device.emergencyShares[0].token;
+    const lockedWatch = await backend.request(`/api/watch/${shareToken}`);
+    assert.equal(lockedWatch.locked, true);
+    const unlockedWatch = await backend.request(`/api/watch/${shareToken}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ pin: '4321' })
+    });
+    assert.equal(unlockedWatch.locked, false);
+    assert.equal(unlockedWatch.device.finderReports.length, 1);
+  } finally {
+    delete globalThis.localStorage;
   }
 });

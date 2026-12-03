@@ -1,13 +1,17 @@
 import {
+  appendApiQueryIfNeeded,
   buildApiUrl,
   getApiBase,
   getDefaultQrBaseUrl,
+  getRemoteSessionToken,
   isNonJsonStaticResponse,
-  setApiBase
+  isStaticHostingMode,
+  setApiBase,
+  setRemoteSessionToken
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
 import { generateQrSvgString } from './qr.js';
-import { createStaticBackend } from './static-preview.js';
+import { STATIC_STORAGE_KEY, createStaticBackend } from './static-preview.js';
 
 const el = (id) => document.getElementById(id);
 
@@ -156,12 +160,17 @@ async function apiFetch(url, options = {}) {
   if (staticBackend) {
     return staticBackend.request(url, options);
   }
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {})
+  };
+  const remoteToken = getApiBase() ? getRemoteSessionToken() : '';
+  if (remoteToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${remoteToken}`;
+  }
   const fetchOptions = {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {})
-    }
+    headers
   };
   if (getApiBase() && !fetchOptions.credentials) {
     fetchOptions.credentials = 'include';
@@ -173,6 +182,7 @@ async function apiFetch(url, options = {}) {
     err.status = res.status;
     err.code = data.code || null;
     if ((res.status === 401 || res.status === 403) && data.code === 'OWNER_AUTH_REQUIRED') {
+      setRemoteSessionToken('');
       handleSessionExpired();
     }
     throw err;
@@ -941,12 +951,12 @@ function renderQrAndFinderTab(device) {
   el('qrDeviceTitle').textContent = `${device.name} (${device.platform})`;
   el('qrReturnNotePreview').textContent = device.ownerReturnNote || '';
 
-  const foundUrl = `${qrBaseOrigin.replace(/\/+$/, '')}/found/${encodeURIComponent(device.finderCode)}`;
+  const foundUrl = appendApiQueryIfNeeded(`${qrBaseOrigin.replace(/\/+$/, '')}/found/${encodeURIComponent(device.finderCode)}`);
   el('finderPortalAnchor').href = foundUrl;
   el('finderPortalAnchor').textContent = foundUrl;
   renderSvgInto(el('finderQrContainer'), generateQrSvgString(foundUrl));
 
-  const beaconUrl = `${qrBaseOrigin.replace(/\/+$/, '')}/beacon?id=${encodeURIComponent(device.id)}&token=${encodeURIComponent(device.beaconToken)}`;
+  const beaconUrl = appendApiQueryIfNeeded(`${qrBaseOrigin.replace(/\/+$/, '')}/beacon?id=${encodeURIComponent(device.id)}&token=${encodeURIComponent(device.beaconToken)}`);
   el('beaconLinkInput').value = beaconUrl;
   el('openBeaconLink').href = beaconUrl;
   renderSvgInto(el('beaconQrContainer'), generateQrSvgString(beaconUrl));
@@ -1010,7 +1020,7 @@ function renderQrAndFinderTab(device) {
       item.style.gap = '8px';
 
       const info = document.createElement('div');
-      const linkUrl = `${qrBaseOrigin.replace(/\/+$/, '')}/watch/${encodeURIComponent(s.token)}`;
+      const linkUrl = appendApiQueryIfNeeded(`${qrBaseOrigin.replace(/\/+$/, '')}/watch/${encodeURIComponent(s.token)}`);
       const a = document.createElement('a');
       a.href = linkUrl;
       a.target = '_blank';
@@ -1425,14 +1435,37 @@ el('saveRetentionBtn').addEventListener('click', async () => {
   showToast(`Retention policy set to ${el('retentionSelect').value}.`);
 });
 
-function triggerDeviceExport(format) {
+async function triggerDeviceExport(format) {
   const device = getSelectedDevice();
   if (!device) return;
   if (staticBackend) {
     staticBackend.downloadExport(device, format);
     return;
   }
-  window.location.href = buildApiUrl(`/api/owner/devices/${encodeURIComponent(device.id)}/export?format=${format}`);
+  const exportUrl = buildApiUrl(`/api/owner/devices/${encodeURIComponent(device.id)}/export?format=${format}`);
+  const remoteToken = getApiBase() ? getRemoteSessionToken() : '';
+  if (!remoteToken) {
+    window.location.href = exportUrl;
+    return;
+  }
+  try {
+    const res = await fetch(exportUrl, {
+      headers: { Authorization: `Bearer ${remoteToken}` },
+      credentials: 'include'
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const blob = await res.blob();
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = `${device.id}-export.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 el('exportDataBtn').addEventListener('click', () => triggerDeviceExport('json'));
@@ -1786,6 +1819,9 @@ el('authLoginForm').addEventListener('submit', async (e) => {
         password: el('authLoginPassword').value
       })
     });
+    if (res.sessionToken && getApiBase()) {
+      setRemoteSessionToken(res.sessionToken);
+    }
     authState = {
       ...authState,
       authenticated: true,
@@ -1827,6 +1863,9 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
         password
       })
     });
+    if (res.sessionToken && getApiBase()) {
+      setRemoteSessionToken(res.sessionToken);
+    }
     authState = {
       ...authState,
       authenticated: true,
@@ -1852,6 +1891,7 @@ el('signOutBtn').addEventListener('click', async () => {
   } catch {
     // Proceed with local cleanup even if server logout call failed.
   }
+  setRemoteSessionToken('');
   clearWorkspaceState();
   const me = await apiFetch('/api/auth/me').catch(() => ({
     authenticated: false,
@@ -1906,21 +1946,44 @@ async function loadOwnerWorkspace() {
   connectEventStream();
 }
 
+async function activateStaticMode() {
+  staticBackend = createStaticBackend();
+  authState = { authenticated: true, mode: 'static', requireAuth: false, hasRegisteredUsers: false, user: null };
+  showDashboardShell();
+  await loadOwnerWorkspace();
+  window.addEventListener('storage', async (evt) => {
+    if (evt.key !== STATIC_STORAGE_KEY || !staticBackend) return;
+    const devRes = await staticBackend.request('/api/owner/devices');
+    devices = devRes.devices || [];
+    if (!devices.some((d) => d.id === selectedDeviceId)) {
+      selectedDeviceId = devices[0]?.id || null;
+    }
+    renderAll();
+  });
+  showToast('Static GitHub Pages Mode active — interactive demo vault loaded.');
+}
+
 async function init() {
   renderChecklist();
   updateFirestoreCurlPreview();
 
+  if (isStaticHostingMode()) {
+    await activateStaticMode();
+    return;
+  }
+
+  const headers = { 'Content-Type': 'application/json' };
+  const remoteToken = getApiBase() ? getRemoteSessionToken() : '';
+  if (remoteToken) {
+    headers.Authorization = `Bearer ${remoteToken}`;
+  }
   const authRes = await fetch(buildApiUrl('/api/auth/me'), {
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     credentials: getApiBase() ? 'include' : 'same-origin'
   });
 
   if (!getApiBase() && isNonJsonStaticResponse(authRes)) {
-    staticBackend = createStaticBackend();
-    authState = { authenticated: true, mode: 'static', requireAuth: false, hasRegisteredUsers: false, user: null };
-    showDashboardShell();
-    await loadOwnerWorkspace();
-    showToast('Static GitHub Pages Mode active — interactive demo vault loaded.');
+    await activateStaticMode();
     return;
   }
 

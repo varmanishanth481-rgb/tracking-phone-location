@@ -277,6 +277,7 @@ export function createAppServer({
   watchdogIntervalMs = 30_000,
   enableWatchdog = true,
   webhookFetchImpl = globalThis.fetch,
+  corsOrigins = [],
   metrics = new ServerMetrics()
 } = {}) {
   const sseClients = new Set();
@@ -400,11 +401,29 @@ export function createAppServer({
     metrics.totalRequests += 1;
     res.setHeader('X-Request-Id', requestId);
 
+    const origin = req.headers.origin;
+    if (origin && Array.isArray(corsOrigins) && corsOrigins.length > 0) {
+      const allowAll = corsOrigins.includes('*');
+      if (allowAll || corsOrigins.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-owner-key, x-beacon-token, x-watch-unlock');
+        res.setHeader('Vary', 'Origin');
+      }
+    }
+
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = decodeURIComponent(url.pathname);
       const method = (req.method || 'GET').toUpperCase();
       const clientIp = req.socket?.remoteAddress || 'unknown';
+
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
 
       if (method === 'GET' && pathname === '/favicon.ico') {
         res.writeHead(204);

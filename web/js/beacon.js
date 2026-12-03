@@ -1,4 +1,9 @@
-import { buildApiUrl, buildWsUrl, isNonJsonStaticResponse } from './api-client.js';
+import {
+  buildWsUrl,
+  isUsingStaticFallback,
+  requestJsonOrStatic
+} from './api-client.js';
+import { STATIC_STORAGE_KEY } from './static-preview.js';
 
 const params = new URLSearchParams(window.location.search);
 let deviceId = params.get('id') || '';
@@ -32,7 +37,7 @@ function setStatusBadge(status) {
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(buildApiUrl(url), {
+  return requestJsonOrStatic(url, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -40,14 +45,6 @@ async function apiFetch(url, options = {}) {
       ...(options.headers || {})
     }
   });
-  if (isNonJsonStaticResponse(res)) {
-    throw new Error('Static hosting detected. Connect a live EchoTrace server via ?api=https://your-server.');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
-  }
-  return data;
 }
 
 function playRecoveryTone() {
@@ -122,6 +119,7 @@ async function processPendingCommands(commands) {
 }
 
 function connectBeaconWebSocket() {
+  if (isUsingStaticFallback()) return;
   if (beaconWs || !deviceId || !beaconToken) return;
   const wsUrl = buildWsUrl(`/ws/beacon?id=${encodeURIComponent(deviceId)}&token=${encodeURIComponent(beaconToken)}`);
   beaconWs = new WebSocket(wsUrl);
@@ -372,6 +370,16 @@ el('revokeStopBtn').addEventListener('click', async () => {
     renderBeaconView();
   } catch (err) {
     showError(err.message);
+  }
+});
+
+window.addEventListener('storage', async (evt) => {
+  if (evt.key !== STATIC_STORAGE_KEY || !isUsingStaticFallback() || !deviceId || !beaconToken) return;
+  try {
+    const res = await apiFetch(`/api/beacon/${encodeURIComponent(deviceId)}/commands`);
+    await processPendingCommands(res.pendingCommands);
+  } catch {
+    // Ignore transient sync failures.
   }
 });
 

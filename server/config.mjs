@@ -26,6 +26,10 @@ export function loadConfig(env = process.env) {
     allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === 'true',
     offlineOnlyGeocode: env.OFFLINE_GEOCODE === 'true',
     requireAuth: env.REQUIRE_AUTH !== 'false',
-    sessionSecret: env.SESSION_SECRET || ''
+    sessionSecret: env.SESSION_SECRET || '',
+    corsOrigins: String(env.CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
   };
 }

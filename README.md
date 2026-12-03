@@ -59,3 +59,6 @@ WEB_DIR=dist npm start
 ```
 
 GitHub Pages deploys directly from `dist/` via `.github/workflows/deploy-pages.yml` (`actions/upload-pages-artifact` -> `path: ./dist`). In GitHub repository **Settings → Pages**, ensure **Build and deployment → Source** is set to **GitHub Actions**.
+
+- **Static Preview Mode (default on `*.github.io`)**: Runs completely in-browser via `localStorage` across Dashboard, Mobile Beacon, Finder Portal, and Emergency Responder Watch with zero backend 404 errors.
+- **Connected Live Backend Mode**: Set the repository variable `ECHOTRACE_API_URL` (or build with `API_BASE_URL=https://your-server.example.com npm run build`, or open with `?api=https://your-server.example.com`) and configure `CORS_ORIGINS=https://varmanishanth481-rgb.github.io` on the Node backend.

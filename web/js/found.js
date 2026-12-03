@@ -1,4 +1,4 @@
-import { buildApiUrl, isNonJsonStaticResponse, readRouteToken } from './api-client.js';
+import { readRouteToken, requestJsonOrStatic } from './api-client.js';
 
 const finderCode = readRouteToken('code', 'found');
 let attachedCoords = null;
@@ -17,14 +17,7 @@ async function loadFinderCard() {
     return;
   }
   try {
-    const res = await fetch(buildApiUrl(`/api/finder/${encodeURIComponent(finderCode)}`));
-    if (isNonJsonStaticResponse(res)) {
-      throw new Error('Static hosting detected. Open this finder link with a live EchoTrace server (?api=https://your-server).');
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || 'Invalid or expired recovery card.');
-    }
+    const data = await requestJsonOrStatic(`/api/finder/${encodeURIComponent(finderCode)}`);
     el('finderLoadingCard').classList.add('hidden');
     el('finderCard').classList.remove('hidden');
     el('finderDeviceLabel').textContent = `${data.deviceLabel} (${data.platform})`;
@@ -62,7 +55,7 @@ el('finderForm').addEventListener('submit', async (e) => {
   el('submitFinderBtn').disabled = true;
 
   try {
-    const res = await fetch(buildApiUrl(`/api/finder/${encodeURIComponent(finderCode)}/report`), {
+    const receipt = await requestJsonOrStatic(`/api/finder/${encodeURIComponent(finderCode)}/report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -72,13 +65,6 @@ el('finderForm').addEventListener('submit', async (e) => {
         lng: attachedCoords?.lng ?? null
       })
     });
-    if (isNonJsonStaticResponse(res)) {
-      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server) to submit drop-off notes.');
-    }
-    const receipt = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(receipt.error || `Failed (${res.status})`);
-    }
     el('finderSuccessBox').textContent = `Sent safely to the owner of ${receipt.deviceLabel} (Report ID: ${receipt.reportId}). Thank you!`;
     el('finderSuccessBox').classList.remove('hidden');
     el('finderForm').reset();

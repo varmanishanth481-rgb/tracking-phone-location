@@ -21,6 +21,20 @@ export function normalizeBasePath(raw) {
 }
 
 /**
+ * Normalizes an optional live backend API base URL (http:// or https://, without trailing slash).
+ */
+export function normalizeApiBase(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid API base URL protocol "${parsed.protocol}" (expected http: or https:).`);
+  }
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+}
+
+/**
  * Strips CSS comments and redundant whitespace outside quoted strings.
  */
 export function minifyCss(css) {
@@ -278,7 +292,15 @@ function build404Html({ basePath, version }) {
 `;
 }
 
-function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId }) {
+function escapeAttr(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId, apiBase }) {
   let compiled = html
     .replace(/href="\/css\/styles\.css"/g, `href="${assetPrefix}css/${cssOutName}"`)
     .replace(/src="\/js\/([^"]+)"/g, (_match, file) => {
@@ -286,11 +308,15 @@ function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId }) 
       return `src="${assetPrefix}js/${hashed}"`;
     });
 
+  const extraMeta = [`  <meta name="echotrace-build" content="${escapeAttr(buildId)}" />`];
+  if (apiBase && !compiled.includes('name="echotrace-api-base"')) {
+    extraMeta.push(`  <meta name="echotrace-api-base" content="${escapeAttr(apiBase)}" />`);
+  }
+
   if (!compiled.includes('name="echotrace-build"')) {
-    compiled = compiled.replace(
-      '<head>',
-      `<head>\n  <meta name="echotrace-build" content="${buildId}" />`
-    );
+    compiled = compiled.replace('<head>', `<head>\n${extraMeta.join('\n')}`);
+  } else if (apiBase && !compiled.includes('name="echotrace-api-base"')) {
+    compiled = compiled.replace('<head>', `<head>\n${extraMeta[1]}`);
   }
   return compiled;
 }
@@ -302,12 +328,14 @@ export async function buildFrontend({
   srcDir = path.join(PROJECT_ROOT, 'web'),
   outDir = path.join(PROJECT_ROOT, 'dist'),
   basePath = '',
+  apiBase = '',
   minify = true,
   version = ''
 } = {}) {
   const resolvedSrc = path.resolve(srcDir);
   const resolvedOut = path.resolve(outDir);
   const cleanBasePath = normalizeBasePath(basePath);
+  const cleanApiBase = normalizeApiBase(apiBase);
 
   let pkgVersion = version;
   if (!pkgVersion) {
@@ -391,7 +419,8 @@ export async function buildFrontend({
       assetPrefix: './',
       cssOutName,
       jsMapping,
-      buildId
+      buildId,
+      apiBase: cleanApiBase
     });
     await fs.writeFile(path.join(resolvedOut, page), rootHtml, 'utf8');
     emittedPages.push(page);
@@ -403,7 +432,8 @@ export async function buildFrontend({
         assetPrefix: '../',
         cssOutName,
         jsMapping,
-        buildId
+        buildId,
+        apiBase: cleanApiBase
       });
       await fs.writeFile(path.join(resolvedOut, routeDir, 'index.html'), nestedHtml, 'utf8');
       emittedPages.push(`${routeDir}/index.html`);
@@ -426,6 +456,8 @@ export async function buildFrontend({
     sourceDir: path.relative(PROJECT_ROOT, resolvedSrc) || 'web',
     outDir: path.relative(PROJECT_ROOT, resolvedOut) || 'dist',
     basePath: cleanBasePath || '/',
+    apiBase: cleanApiBase || null,
+    mode: cleanApiBase ? 'remote-api' : 'static-preview-capable',
     css: `css/${cssOutName}`,
     js: Object.fromEntries(Array.from(jsMapping.entries()).map(([src, out]) => [src, `js/${out}`])),
     pages: emittedPages
@@ -447,17 +479,20 @@ function parseCliArgs(argv) {
       ? path.resolve(PROJECT_ROOT, process.env.BUILD_OUT_DIR)
       : path.join(PROJECT_ROOT, 'dist'),
     basePath: process.env.BASE_PATH || '',
+    apiBase: process.env.API_BASE_URL || '',
     minify: true
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--src' && argv[i + 1]) {
+    if (arg === '--src' && argv[i + 1] !== undefined) {
       opts.srcDir = path.resolve(PROJECT_ROOT, argv[++i]);
-    } else if (arg === '--out-dir' && argv[i + 1]) {
+    } else if (arg === '--out-dir' && argv[i + 1] !== undefined) {
       opts.outDir = path.resolve(PROJECT_ROOT, argv[++i]);
-    } else if (arg === '--base-path' && argv[i + 1]) {
+    } else if (arg === '--base-path' && argv[i + 1] !== undefined) {
       opts.basePath = argv[++i];
+    } else if (arg === '--api-base' && argv[i + 1] !== undefined) {
+      opts.apiBase = argv[++i];
     } else if (arg === '--no-minify') {
       opts.minify = false;
     }
@@ -470,6 +505,7 @@ if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
   const manifest = await buildFrontend(opts);
   console.log(`Built EchoTrace static frontend (${manifest.buildId}) -> ${manifest.outDir}/`);
+  console.log(`  Mode  : ${manifest.mode}${manifest.apiBase ? ` (${manifest.apiBase})` : ''}`);
   console.log(`  CSS   : ${manifest.css}`);
   console.log(`  JS    : ${Object.keys(manifest.js).length} compiled ES modules`);
   console.log(`  Pages : ${manifest.pages.join(', ')}, 404.html`);

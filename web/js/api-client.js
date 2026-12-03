@@ -1,5 +1,10 @@
+import { createStaticBackend } from './static-preview.js';
+
 const API_BASE_STORAGE_KEY = 'echotrace_api_base';
+const SESSION_TOKEN_STORAGE_KEY = 'echotrace_remote_session_token';
 const KNOWN_LEAF_PAGES = new Set(['index.html', 'beacon.html', 'found.html', 'watch.html', 'beacon', 'found', 'watch']);
+const STATIC_HOST_SUFFIXES = ['.github.io', '.pages.dev', '.netlify.app', '.vercel.app', '.gitlab.io', '.surge.sh'];
+let sharedStaticBackend = null;
 
 function normalizeHttpOrigin(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -18,6 +23,15 @@ function normalizeHttpOrigin(raw) {
   }
 }
 
+export function getBuildApiBase() {
+  try {
+    const meta = document.querySelector('meta[name="echotrace-api-base"]');
+    return normalizeHttpOrigin(meta?.getAttribute('content') || '');
+  } catch {
+    return '';
+  }
+}
+
 export function getApiBase() {
   try {
     const params = new URLSearchParams(window.location.search);
@@ -28,18 +42,20 @@ export function getApiBase() {
         localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
       } else {
         localStorage.removeItem(API_BASE_STORAGE_KEY);
+        sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
       }
       return normalized;
     }
-    return normalizeHttpOrigin(localStorage.getItem(API_BASE_STORAGE_KEY) || '');
+    return normalizeHttpOrigin(localStorage.getItem(API_BASE_STORAGE_KEY) || '') || getBuildApiBase();
   } catch {
-    return '';
+    return getBuildApiBase();
   }
 }
 
 export function setApiBase(raw) {
   const normalized = normalizeHttpOrigin(raw);
   try {
+    sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
     if (normalized) {
       localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
     } else {
@@ -49,6 +65,37 @@ export function setApiBase(raw) {
     // Ignore storage quota / privacy restrictions.
   }
   return normalized;
+}
+
+export function getRemoteSessionToken() {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setRemoteSessionToken(token) {
+  try {
+    if (token) {
+      sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, String(token));
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+export function isStaticHostingMode() {
+  if (getApiBase()) return false;
+  try {
+    if (window.location.protocol === 'file:') return true;
+    const host = (window.location.hostname || '').toLowerCase();
+    return STATIC_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+  } catch {
+    return false;
+  }
 }
 
 export function buildApiUrl(apiPath) {
@@ -67,11 +114,25 @@ export function buildWsUrl(wsPathWithQuery) {
   return `${wsProto}//${parsed.host}${basePath}${cleanPath}`;
 }
 
+export function appendApiQueryIfNeeded(targetUrl) {
+  const apiBase = getApiBase();
+  if (!apiBase || apiBase === getBuildApiBase()) return targetUrl;
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.origin !== apiBase && !parsed.searchParams.has('api')) {
+      parsed.searchParams.set('api', apiBase);
+      return parsed.toString();
+    }
+  } catch {
+    // Return original string if URL parsing fails.
+  }
+  return targetUrl;
+}
+
 export function getAppBasePath() {
   const rawSegments = window.location.pathname.split('/').filter(Boolean);
   if (rawSegments.length === 0) return '';
 
-  // Strip dynamic route parameters (/found/:code, /watch/:token) and known page names.
   const routeIdx = rawSegments.findIndex((seg) => seg === 'found' || seg === 'watch' || seg === 'beacon');
   if (routeIdx >= 0) {
     const prefix = rawSegments.slice(0, routeIdx);
@@ -88,8 +149,6 @@ export function getAppBasePath() {
 }
 
 export function getDefaultQrBaseUrl() {
-  const apiBase = getApiBase();
-  if (apiBase) return apiBase;
   return `${window.location.origin}${getAppBasePath()}`;
 }
 
@@ -113,4 +172,30 @@ export function readRouteToken(queryKey, routePrefix) {
 export function isNonJsonStaticResponse(res) {
   const contentType = String(res.headers.get('content-type') || '').toLowerCase();
   return (res.status === 404 || res.status === 405) && !contentType.includes('application/json');
+}
+
+export function getSharedStaticBackend() {
+  if (!sharedStaticBackend) {
+    sharedStaticBackend = createStaticBackend();
+  }
+  return sharedStaticBackend;
+}
+
+export function isUsingStaticFallback() {
+  return Boolean(sharedStaticBackend) || isStaticHostingMode();
+}
+
+export async function requestJsonOrStatic(apiPath, options = {}) {
+  if (isUsingStaticFallback()) {
+    return getSharedStaticBackend().request(apiPath, options);
+  }
+  const res = await fetch(buildApiUrl(apiPath), options);
+  if (!getApiBase() && isNonJsonStaticResponse(res)) {
+    return getSharedStaticBackend().request(apiPath, options);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
 }

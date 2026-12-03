@@ -26,6 +26,7 @@ const { server, closeAll } = createAppServer({
   requireAuth: cfg.requireAuth,
   watchdogIntervalMs: cfg.watchdogIntervalMs,
   geocodeOptions: cfg.offlineOnlyGeocode ? { offlineOnly: true } : {},
+  corsOrigins: cfg.corsOrigins,
   metrics
 });
 
