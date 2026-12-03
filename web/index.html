@@ -167,6 +167,24 @@
     </aside>
 
     <main class="main-pane">
+      <div id="staticPreviewNotice" class="alert-banner alert-info hidden">
+        <div class="stack-sm" style="flex: 1;">
+          <div>
+            <strong>Static Preview Mode (Browser-Local Demo)</strong> &mdash;
+            <span style="font-size: 0.82rem;">Showing demo seed data stored in this browser only. For real-time cross-device GPS syncing, connect a live EchoTrace server or enable Live Firestore Auto-Sync.</span>
+          </div>
+          <div id="inlineConnectServerRow" class="row-wrap hidden">
+            <input id="inlineApiUrlInput" class="input" type="url" placeholder="https://your-echotrace-server.example.com" style="flex: 1; min-width: 220px;" />
+            <button id="inlineApiConnectBtn" class="btn btn-primary btn-sm" type="button">Connect Live Backend</button>
+          </div>
+        </div>
+        <div class="row-wrap">
+          <button id="bannerConnectServerBtn" class="btn btn-primary btn-sm" type="button">Connect Live Server</button>
+          <button id="bannerOpenFirestoreBtn" class="btn btn-sm" type="button">Live Firestore Sync</button>
+          <button id="bannerOpenBeaconBtn" class="btn btn-emerald btn-sm" type="button">Test This Browser GPS</button>
+        </div>
+      </div>
+
       <div id="activeAlertBanner" class="alert-banner alert-info hidden">
         <div id="activeAlertText"></div>
         <div id="activeAlertMeta" class="badge badge-demo"></div>
@@ -377,7 +395,7 @@
               </div>
             </div>
             <p class="panel-sub">
-              Tip: If pairing a physical phone on Wi-Fi, start the server with <code>HOST=0.0.0.0 npm start</code> and select your LAN IP in the QR host selector.
+              Tip: Mobile browsers require <strong>HTTPS</strong> (or <code>localhost</code>) for GPS Geolocation. To pair a physical phone to your local backend, expose port <code>4173</code> over HTTPS (e.g. Cloudflare Tunnel, ngrok, or Tailscale) and set that HTTPS URL as the QR host (or connect GitHub Pages via <code>?api=https://...</code>). Plain <code>http://&lt;LAN-IP&gt;</code> works for the Android Kotlin app but blocks browser GPS.
             </p>
           </div>
 
@@ -402,15 +420,20 @@
               <div class="grid-2">
                 <div>
                   <label class="field-label" for="fsApiKey">Web API Key (optional)</label>
-                  <input id="fsApiKey" class="input" type="text" placeholder="AIza..." />
+                  <input id="fsApiKey" class="input" type="text" autocomplete="off" placeholder="AIza..." />
                 </div>
                 <div>
                   <label class="field-label" for="fsIdToken">Bearer ID Token (required by rules)</label>
-                  <input id="fsIdToken" class="input" type="password" placeholder="eyJ..." />
+                  <input id="fsIdToken" class="input" type="password" autocomplete="off" placeholder="eyJ..." />
                 </div>
               </div>
               <div class="row-wrap">
                 <button class="btn btn-primary btn-sm" type="submit">Fetch &amp; Plot from Firestore</button>
+                <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
+                  <input id="fsAutoSyncCheckbox" type="checkbox" checked />
+                  <span>Live Auto-Sync (5s)</span>
+                </label>
+                <button id="fsStopSyncBtn" class="btn btn-sm hidden" type="button">Stop Auto-Sync</button>
                 <span id="fsStatusLabel" class="panel-sub"></span>
               </div>
             </form>
@@ -579,7 +602,7 @@
               <div class="section-heading"><span>Outbound Signed Alert Webhook (HTTPS) &amp; Outbox</span></div>
               <div class="grid-2">
                 <input id="webhookUrlInput" class="input" type="url" placeholder="https://alerts.example.com/hook" />
-                <input id="webhookSecretInput" class="input" type="password" placeholder="Optional HMAC signing secret" />
+                <input id="webhookSecretInput" class="input" type="password" autocomplete="off" placeholder="Optional HMAC signing secret" />
               </div>
               <div class="row-wrap">
                 <button id="saveWebhookBtn" class="btn btn-sm btn-primary" type="button">Save Webhook</button>

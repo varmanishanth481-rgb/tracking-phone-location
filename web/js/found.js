@@ -1,6 +1,6 @@
 import { readRouteToken, requestJsonOrStatic } from './api-client.js';
 import { loadAppSettings } from './app-settings.js';
-import { requestHighAccuracyPosition } from './geolocation.js';
+import { classifyLocationPrecision, requestHighAccuracyPosition } from './geolocation.js';
 import { initSettingsModal } from './settings-modal.js';
 
 const finderCode = readRouteToken('code', 'found');
@@ -70,7 +70,10 @@ el('attachGpsBtn').addEventListener('click', async () => {
     const accLabel = Number.isFinite(res.coords.accuracyMeters)
       ? ` (±${Math.round(res.coords.accuracyMeters)}m)`
       : '';
-    statusEl.textContent = `Pin attached: ${attachedCoords.lat}, ${attachedCoords.lng}${accLabel}`;
+    const precision = classifyLocationPrecision(res.coords.accuracyMeters);
+    statusEl.textContent = precision.isCoarse
+      ? `Pin attached: ${attachedCoords.lat}, ${attachedCoords.lng}${accLabel} — coarse network estimate; retry outdoors for exact GPS.`
+      : `Pin attached: ${attachedCoords.lat}, ${attachedCoords.lng}${accLabel}`;
     btn.textContent = 'Update GPS Pin (Optional)';
   } finally {
     btn.disabled = false;

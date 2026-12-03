@@ -1,6 +1,7 @@
 import {
   appendApiQueryIfNeeded,
   buildApiUrl,
+  buildWsUrl,
   getApiBase,
   getDefaultQrBaseUrl,
   getRemoteSessionToken,
@@ -11,6 +12,7 @@ import {
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
 import { loadAppSettings } from './app-settings.js';
+import { classifyLocationPrecision } from './geolocation.js';
 import { generateQrSvgString } from './qr.js';
 import { safeLocalStorage } from './safe-storage.js';
 import { initSettingsModal } from './settings-modal.js';
@@ -21,9 +23,14 @@ const el = (id) => document.getElementById(id);
 let devices = [];
 let selectedDeviceId = null;
 let firestoreOverridePoint = null;
+let firestoreSyncTimer = null;
 let authState = { authenticated: false, mode: null, requireAuth: true, hasRegisteredUsers: false, user: null };
 let staticBackend = null;
 let eventSource = null;
+let ownerWs = null;
+let streamGeneration = 0;
+let streamFallbackTimer = null;
+let streamReconnectTimer = null;
 let mapMode = typeof window.L === 'object' ? 'street' : 'radar';
 let leafletMap = null;
 let leafletLayerGroup = null;
@@ -875,19 +882,32 @@ function renderTelemetry(device) {
   }
 
   el('statStatus').textContent = firestoreOverridePoint
-    ? 'FIRESTORE SYNC'
+    ? (firestoreSyncTimer ? 'FIRESTORE LIVE' : 'FIRESTORE SYNC')
     : device.status.replaceAll('_', ' ').toUpperCase();
 
   el('statBattery').textContent = active
     ? `${active.batteryPct !== null && active.batteryPct !== undefined ? `${active.batteryPct}%` : 'N/A'} (${active.eventType.replaceAll('_', ' ')})`
     : 'Awaiting beacon';
 
-  el('statCoords').textContent = active ? `${active.lat.toFixed(5)}, ${active.lng.toFixed(5)}` : 'No fix yet';
+  const accSuffix =
+    active && Number.isFinite(active.accuracyMeters)
+      ? ` (±${Math.round(active.accuracyMeters)}m)`
+      : '';
+  el('statCoords').textContent = active ? `${active.lat.toFixed(5)}, ${active.lng.toFixed(5)}${accSuffix}` : 'No fix yet';
   el('statLastSeen').textContent = active ? formatTimeAgo(active.ts) : 'Never';
 
   if (active) {
+    const precision = classifyLocationPrecision(active.accuracyMeters);
+    const isDemoSeedFix = Boolean(device?.isDemo && !firestoreOverridePoint && String(active.source || '').includes('sim'));
     el('addressHeadline').textContent = active.address?.shortLabel || `${active.lat.toFixed(5)}, ${active.lng.toFixed(5)}`;
-    el('addressSubline').textContent = `${active.address?.formattedAddress || 'Reverse-geocoded coordinate'} • Provider: ${active.address?.provider || active.source}`;
+    const baseSubline = `${active.address?.formattedAddress || 'Reverse-geocoded coordinate'} • Provider: ${active.address?.provider || active.source}`;
+    if (isDemoSeedFix) {
+      el('addressSubline').textContent = `${baseSubline} • Demo seed coordinates (open Mobile Beacon, Live Server, or Firestore Sync for real GPS)`;
+    } else if (precision.isCoarse) {
+      el('addressSubline').textContent = `${baseSubline} • ${precision.hint}`;
+    } else {
+      el('addressSubline').textContent = baseSubline;
+    }
     const links = active.address?.mapsLinks || {
       googleMaps: `https://www.google.com/maps/search/?api=1&query=${active.lat},${active.lng}`,
       appleMaps: `https://maps.apple.com/?ll=${active.lat},${active.lng}`
@@ -959,7 +979,7 @@ function renderQrAndFinderTab(device) {
   el('finderPortalAnchor').textContent = foundUrl;
   renderSvgInto(el('finderQrContainer'), generateQrSvgString(foundUrl));
 
-  const beaconUrl = appendApiQueryIfNeeded(`${qrBaseOrigin.replace(/\/+$/, '')}/beacon?id=${encodeURIComponent(device.id)}&token=${encodeURIComponent(device.beaconToken)}`);
+  const beaconUrl = buildBeaconPageUrl(device);
   el('beaconLinkInput').value = beaconUrl;
   el('openBeaconLink').href = beaconUrl;
   renderSvgInto(el('beaconQrContainer'), generateQrSvgString(beaconUrl));
@@ -1223,20 +1243,32 @@ function renderAll() {
   renderPrivacyTab(device);
 }
 
+function buildBeaconPageUrl(device) {
+  return appendApiQueryIfNeeded(
+    `${qrBaseOrigin.replace(/\/+$/, '')}/beacon?id=${encodeURIComponent(device.id)}&token=${encodeURIComponent(device.beaconToken)}`
+  );
+}
+
+function switchToTab(tabId) {
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabId);
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => {
+    p.classList.toggle('hidden', p.id !== tabId);
+  });
+  if (tabId === 'mapTab') {
+    syncMapVisibility();
+    if (!isLeafletMode()) renderRadarMap(getSelectedDevice());
+  }
+  if (tabId === 'privacyTab') {
+    refreshEngineMetrics();
+  }
+}
+
 /* ---------- Event Listeners & Boot ---------- */
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
-    btn.classList.add('active');
-    el(btn.dataset.tab).classList.remove('hidden');
-    if (btn.dataset.tab === 'mapTab') {
-      syncMapVisibility();
-      if (!isLeafletMode()) renderRadarMap(getSelectedDevice());
-    }
-    if (btn.dataset.tab === 'privacyTab') {
-      refreshEngineMetrics();
-    }
+    switchToTab(btn.dataset.tab);
   });
 });
 
@@ -1624,9 +1656,10 @@ el('deleteDeviceBtn').addEventListener('click', async () => {
   el(id).addEventListener('input', updateFirestoreCurlPreview);
 });
 
-el('firestoreSyncForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  el('fsStatusLabel').textContent = 'Querying Firestore REST API...';
+async function syncFirestoreOnce({ silent = false } = {}) {
+  if (!silent) {
+    el('fsStatusLabel').textContent = 'Querying Firestore REST API...';
+  }
   try {
     const point = await fetchLastLocationFromFirestore({
       projectId: el('fsProjectId').value,
@@ -1636,23 +1669,94 @@ el('firestoreSyncForm').addEventListener('submit', async (e) => {
     });
     const geoRes = await apiFetch('/api/geocode/reverse', {
       method: 'POST',
-      body: JSON.stringify({ lat: point.lat, lng: point.lng })
-    });
-    point.address = geoRes.address;
+      body: JSON.stringify({ lat: point.lat, lng: point.lng, label: point.addressLabel || undefined })
+    }).catch(() => null);
+    const resolvedAddr = geoRes?.address;
+    const isGenericFallback =
+      !resolvedAddr ||
+      resolvedAddr.provider === 'static-preview' ||
+      resolvedAddr.provider === 'offline-coordinate-fallback';
+    if (isGenericFallback && point.addressLabel) {
+      point.address = {
+        shortLabel: point.addressLabel,
+        formattedAddress: `${point.addressLabel} (${point.lat.toFixed(5)}, ${point.lng.toFixed(5)})`,
+        provider: 'firestore-device-geocoder',
+        mapsLinks: resolvedAddr?.mapsLinks || {
+          googleMaps: `https://www.google.com/maps/search/?api=1&query=${point.lat},${point.lng}`,
+          appleMaps: `https://maps.apple.com/?ll=${point.lat},${point.lng}`
+        }
+      };
+    } else {
+      point.address = resolvedAddr || null;
+    }
     firestoreOverridePoint = point;
-    el('fsStatusLabel').textContent = `Synced ${point.lat}, ${point.lng}`;
+    const autoLabel = firestoreSyncTimer ? ' (Live 5s sync)' : '';
+    el('fsStatusLabel').textContent = `Synced ${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}${autoLabel}`;
     renderTelemetry(getSelectedDevice());
-    showToast('Firestore location plotted and reverse-geocoded.');
+    if (!silent) {
+      showToast('Firestore location plotted and synced.');
+    }
+    return true;
   } catch (err) {
     el('fsStatusLabel').textContent = err.message;
-    showToast(err.message);
+    if (!silent) {
+      showToast(err.message);
+    }
+    return false;
+  }
+}
+
+function stopFirestoreAutoSync() {
+  if (firestoreSyncTimer) {
+    clearInterval(firestoreSyncTimer);
+    firestoreSyncTimer = null;
+  }
+  el('fsStopSyncBtn')?.classList.add('hidden');
+  renderTelemetry(getSelectedDevice());
+}
+
+function startFirestoreAutoSync() {
+  stopFirestoreAutoSync();
+  el('fsStopSyncBtn')?.classList.remove('hidden');
+  firestoreSyncTimer = setInterval(() => {
+    syncFirestoreOnce({ silent: true });
+  }, 5_000);
+}
+
+el('fsStopSyncBtn')?.addEventListener('click', () => {
+  stopFirestoreAutoSync();
+  el('fsStatusLabel').textContent = 'Auto-sync stopped.';
+  showToast('Firestore live auto-sync stopped.');
+});
+
+el('firestoreSyncForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const ok = await syncFirestoreOnce({ silent: false });
+  if (ok && el('fsAutoSyncCheckbox')?.checked) {
+    startFirestoreAutoSync();
+  } else if (!el('fsAutoSyncCheckbox')?.checked) {
+    stopFirestoreAutoSync();
   }
 });
 
 function closeEventStream() {
+  streamGeneration += 1;
+  if (streamReconnectTimer) {
+    clearTimeout(streamReconnectTimer);
+    streamReconnectTimer = null;
+  }
+  if (streamFallbackTimer) {
+    clearInterval(streamFallbackTimer);
+    streamFallbackTimer = null;
+  }
   if (eventSource) {
     eventSource.close();
     eventSource = null;
+  }
+  if (ownerWs) {
+    const ws = ownerWs;
+    ownerWs = null;
+    ws.close();
   }
 }
 
@@ -1681,6 +1785,7 @@ function clearAuthError() {
 
 function clearWorkspaceState() {
   closeEventStream();
+  stopFirestoreAutoSync();
   devices = [];
   selectedDeviceId = null;
   firestoreOverridePoint = null;
@@ -1724,6 +1829,8 @@ function showDashboardShell() {
   el('openAuthGateBtn').textContent = isStatic ? 'Connect Server' : 'Sign In / Sign Up';
   el('openAuthGateBtn').classList.toggle('hidden', !isLoopback && !isStatic);
   el('signOutBtn').classList.toggle('hidden', isLoopback || isStatic);
+  el('staticPreviewNotice')?.classList.toggle('hidden', !isStatic);
+  el('inlineConnectServerRow')?.classList.add('hidden');
 }
 
 function handleSessionExpired() {
@@ -1737,60 +1844,223 @@ function handleSessionExpired() {
   showAuthGate({ mode: 'login', message: 'Your session expired. Please sign in again.' });
 }
 
-function connectEventStream() {
+function handleLiveStreamEvent(eventName, payload) {
+  if (!payload) return;
+  if (eventName === 'device_created' || eventName === 'device_updated') {
+    if (payload.device) {
+      upsertDevice(payload.device);
+      renderAll();
+    }
+    return;
+  }
+  if (eventName === 'finder_report' && payload.device) {
+    upsertDevice(payload.device);
+    renderAll();
+    const msg = `Good Samaritan drop-off alert for ${payload.device.name}!`;
+    showToast(msg);
+    maybeNotifyBrowser('EchoTrace Finder Alert', msg);
+    return;
+  }
+  if (eventName === 'anomaly_alert' && payload.alerts?.[0]) {
+    showToast(payload.alerts[0].summary);
+    maybeNotifyBrowser('EchoTrace Anomaly Alert', payload.alerts[0].summary);
+    return;
+  }
+  if (eventName === 'offline_alert' && payload.device) {
+    upsertDevice(payload.device);
+    renderAll();
+    const msg = `Watchdog: ${payload.device.name} went offline — dead-reckoning zone activated.`;
+    showToast(msg);
+    maybeNotifyBrowser('EchoTrace Offline Alert', msg);
+    return;
+  }
+  if (eventName === 'escalation_alert' && payload.device) {
+    upsertDevice(payload.device);
+    renderAll();
+    showToast(`Tier-2 Escalation: ${payload.device.name} entered Lost Mode.`);
+    return;
+  }
+  if (eventName === 'device_deleted' && payload.deviceId) {
+    devices = devices.filter((d) => d.id !== payload.deviceId);
+    if (selectedDeviceId === payload.deviceId) selectedDeviceId = devices[0]?.id || null;
+    renderAll();
+  }
+}
+
+function startStreamFallbackPolling(generation) {
+  if (streamFallbackTimer || staticBackend) return;
+  streamFallbackTimer = setInterval(async () => {
+    if (generation !== streamGeneration || staticBackend) return;
+    try {
+      const devRes = await apiFetch('/api/owner/devices');
+      devices = devRes.devices || [];
+      if (!devices.some((d) => d.id === selectedDeviceId)) {
+        selectedDeviceId = devices[0]?.id || null;
+      }
+      renderAll();
+    } catch {
+      // Ignore transient poll errors while reconnecting.
+    }
+  }, 8_000);
+}
+
+function stopStreamFallbackPolling() {
+  if (streamFallbackTimer) {
+    clearInterval(streamFallbackTimer);
+    streamFallbackTimer = null;
+  }
+}
+
+async function connectEventStream() {
+  const generation = ++streamGeneration;
   closeEventStream();
+  streamGeneration = generation;
+
   if (staticBackend) {
     el('sseStatusText').textContent = 'Static Preview Active';
     return;
   }
-  const source = new EventSource(buildApiUrl('/api/events'), getApiBase() ? { withCredentials: true } : undefined);
+
+  let streamQuery = '';
+  if (getApiBase() && getRemoteSessionToken()) {
+    try {
+      const tokenRes = await apiFetch('/api/auth/stream-token', { method: 'POST' });
+      if (generation !== streamGeneration) return;
+      if (tokenRes?.streamToken) {
+        streamQuery = `?streamToken=${encodeURIComponent(tokenRes.streamToken)}`;
+      }
+    } catch {
+      if (generation !== streamGeneration) return;
+    }
+  }
+
+  const sseUrl = buildApiUrl(`/api/events${streamQuery}`);
+  const source = new EventSource(sseUrl, getApiBase() && !streamQuery ? { withCredentials: true } : undefined);
   eventSource = source;
+
+  const isWsOpen = () => Boolean(ownerWs && ownerWs.readyState === WebSocket.OPEN);
+
   source.addEventListener('connected', () => {
+    if (generation !== streamGeneration) return;
+    stopStreamFallbackPolling();
     el('sseStatusText').textContent = 'Live Recovery Stream Active';
   });
-  source.addEventListener('device_created', (evt) => {
-    const { device } = JSON.parse(evt.data);
-    upsertDevice(device);
-    renderAll();
-  });
-  source.addEventListener('device_updated', (evt) => {
-    const { device } = JSON.parse(evt.data);
-    upsertDevice(device);
-    renderAll();
-  });
-  source.addEventListener('finder_report', (evt) => {
-    const { device } = JSON.parse(evt.data);
-    upsertDevice(device);
-    renderAll();
-    const msg = `Good Samaritan drop-off alert for ${device.name}!`;
-    showToast(msg);
-    maybeNotifyBrowser('EchoTrace Finder Alert', msg);
-  });
-  source.addEventListener('anomaly_alert', (evt) => {
-    const { alerts } = JSON.parse(evt.data);
-    if (alerts?.[0]) {
-      showToast(alerts[0].summary);
-      maybeNotifyBrowser('EchoTrace Anomaly Alert', alerts[0].summary);
-    }
-  });
-  source.addEventListener('offline_alert', (evt) => {
-    const { device } = JSON.parse(evt.data);
-    upsertDevice(device);
-    renderAll();
-    const msg = `Watchdog: ${device.name} went offline — dead-reckoning zone activated.`;
-    showToast(msg);
-    maybeNotifyBrowser('EchoTrace Offline Alert', msg);
-  });
-  source.addEventListener('device_deleted', (evt) => {
-    const { deviceId } = JSON.parse(evt.data);
-    devices = devices.filter((d) => d.id !== deviceId);
-    if (selectedDeviceId === deviceId) selectedDeviceId = devices[0]?.id || null;
-    renderAll();
-  });
+  for (const evtName of [
+    'device_created',
+    'device_updated',
+    'finder_report',
+    'anomaly_alert',
+    'offline_alert',
+    'escalation_alert',
+    'device_deleted'
+  ]) {
+    source.addEventListener(evtName, (evt) => {
+      if (generation !== streamGeneration) return;
+      try {
+        handleLiveStreamEvent(evtName, JSON.parse(evt.data));
+      } catch {
+        // Ignore malformed SSE payload.
+      }
+    });
+  }
   source.onerror = () => {
+    if (generation !== streamGeneration) return;
+    if (isWsOpen()) {
+      el('sseStatusText').textContent = 'Live Recovery Stream Active (WS)';
+      return;
+    }
     el('sseStatusText').textContent = 'Reconnecting stream...';
+    startStreamFallbackPolling(generation);
+    if (getApiBase() && !streamReconnectTimer) {
+      streamReconnectTimer = setTimeout(() => {
+        streamReconnectTimer = null;
+        if (generation === streamGeneration) {
+          connectEventStream();
+        }
+      }, 6_000);
+    }
   };
+
+  try {
+    const ws = new WebSocket(buildWsUrl(`/ws/owner${streamQuery}`));
+    ownerWs = ws;
+    ws.addEventListener('open', () => {
+      if (generation !== streamGeneration) {
+        ws.close();
+        return;
+      }
+      stopStreamFallbackPolling();
+      el('sseStatusText').textContent = 'Live Recovery Stream Active';
+    });
+    ws.addEventListener('message', (evt) => {
+      if (generation !== streamGeneration) return;
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg?.type && msg.type !== 'ws_connected' && msg.type !== 'pong') {
+          handleLiveStreamEvent(msg.type, msg);
+        }
+      } catch {
+        // Ignore malformed WS frame.
+      }
+    });
+    ws.addEventListener('close', () => {
+      if (ownerWs === ws) {
+        ownerWs = null;
+      }
+      if (generation === streamGeneration && source.readyState !== EventSource.OPEN) {
+        startStreamFallbackPolling(generation);
+      }
+    });
+  } catch {
+    // WebSocket optional when SSE succeeds.
+  }
 }
+
+function applyServerApiBase(rawUrl) {
+  const normalized = setApiBase(rawUrl);
+  if (safeLocalStorage.isMemoryFallback()) {
+    const nextUrl = new URL(window.location.href);
+    if (normalized) {
+      nextUrl.searchParams.set('api', normalized);
+    } else {
+      nextUrl.searchParams.delete('api');
+    }
+    window.location.href = nextUrl.toString();
+  } else {
+    window.location.reload();
+  }
+}
+
+el('bannerConnectServerBtn')?.addEventListener('click', () => {
+  const row = el('inlineConnectServerRow');
+  const input = el('inlineApiUrlInput');
+  if (!row || !input) return;
+  input.value = getApiBase();
+  row.classList.toggle('hidden');
+  if (!row.classList.contains('hidden')) {
+    input.focus();
+  }
+});
+
+el('inlineApiConnectBtn')?.addEventListener('click', () => {
+  const raw = el('inlineApiUrlInput')?.value || '';
+  applyServerApiBase(raw);
+});
+
+el('bannerOpenFirestoreBtn')?.addEventListener('click', () => {
+  switchToTab('pairTab');
+  el('fsProjectId')?.focus();
+});
+
+el('bannerOpenBeaconBtn')?.addEventListener('click', () => {
+  const device = getSelectedDevice();
+  if (!device) {
+    showToast('Register or select a device first.');
+    return;
+  }
+  const url = buildBeaconPageUrl(device);
+  window.open(url, '_blank', 'noopener,noreferrer');
+});
 
 el('authTabLoginBtn').addEventListener('click', () => setAuthTab('login'));
 el('authTabRegisterBtn').addEventListener('click', () => setAuthTab('register'));
@@ -1802,18 +2072,7 @@ el('openAuthGateBtn').addEventListener('click', () => {
     const current = getApiBase();
     const next = window.prompt('Enter EchoTrace backend server URL (e.g. https://your-server.example.com), or leave blank for Static Preview:', current);
     if (next === null) return;
-    const normalized = setApiBase(next);
-    if (safeLocalStorage.isMemoryFallback()) {
-      const nextUrl = new URL(window.location.href);
-      if (normalized) {
-        nextUrl.searchParams.set('api', normalized);
-      } else {
-        nextUrl.searchParams.delete('api');
-      }
-      window.location.href = nextUrl.toString();
-    } else {
-      window.location.reload();
-    }
+    applyServerApiBase(next);
     return;
   }
   showAuthGate({

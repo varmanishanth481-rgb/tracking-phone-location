@@ -1,10 +1,12 @@
 import {
   buildWsUrl,
+  getApiBase,
   isUsingStaticFallback,
   requestJsonOrStatic
 } from './api-client.js';
 import { loadAppSettings } from './app-settings.js';
 import {
+  classifyLocationPrecision,
   isSecureGeolocationContext,
   observeGeolocationPermissionChange,
   requestHighAccuracyPosition,
@@ -23,8 +25,12 @@ let permissionObserver = null;
 let watchGeneration = 0;
 let commandPollTimer = null;
 let beaconWs = null;
+let beaconWsReconnectTimer = null;
+let pendingRefinementTimer = null;
+let pendingRefinementCoords = null;
 let lastPingAtMs = 0;
 let lastPingAccuracyMeters = null;
+let lastPingCoords = null;
 let sosSentForLowBattery = false;
 let currentBatteryPct = null;
 let currentIsCharging = null;
@@ -85,6 +91,21 @@ function updateAccuracyModeBadge(settings = loadAppSettings()) {
   } else {
     badge.className = 'badge badge-offline';
     badge.textContent = 'STANDARD LOCATION';
+  }
+}
+
+function updateSyncModeBadge() {
+  const badge = el('beaconSyncModeBadge');
+  if (!badge) return;
+  if (isUsingStaticFallback()) {
+    badge.className = 'badge badge-offline';
+    badge.textContent = 'STATIC PREVIEW (THIS BROWSER)';
+  } else if (getApiBase()) {
+    badge.className = 'badge badge-online';
+    badge.textContent = 'LIVE REMOTE SYNC';
+  } else {
+    badge.className = 'badge badge-online';
+    badge.textContent = 'LIVE SERVER SYNC';
   }
 }
 
@@ -173,10 +194,15 @@ async function processPendingCommands(commands) {
 function connectBeaconWebSocket() {
   if (isUsingStaticFallback()) return;
   if (beaconWs || !deviceId || !beaconToken) return;
+  if (beaconWsReconnectTimer) {
+    clearTimeout(beaconWsReconnectTimer);
+    beaconWsReconnectTimer = null;
+  }
   const wsUrl = buildWsUrl(`/ws/beacon?id=${encodeURIComponent(deviceId)}&token=${encodeURIComponent(beaconToken)}`);
-  beaconWs = new WebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  beaconWs = ws;
 
-  beaconWs.addEventListener('message', (evt) => {
+  ws.addEventListener('message', (evt) => {
     try {
       const msg = JSON.parse(evt.data);
       if (msg.type === 'command' && msg.command) {
@@ -187,15 +213,30 @@ function connectBeaconWebSocket() {
     }
   });
 
-  beaconWs.addEventListener('close', () => {
-    beaconWs = null;
+  ws.addEventListener('close', () => {
+    if (beaconWs === ws) {
+      beaconWs = null;
+    }
+    if (deviceInfo?.consent?.accepted && !isUsingStaticFallback() && !beaconWsReconnectTimer) {
+      beaconWsReconnectTimer = setTimeout(() => {
+        beaconWsReconnectTimer = null;
+        if (deviceInfo?.consent?.accepted) {
+          connectBeaconWebSocket();
+        }
+      }, 5_000);
+    }
   });
 }
 
 function disconnectBeaconWebSocket() {
+  if (beaconWsReconnectTimer) {
+    clearTimeout(beaconWsReconnectTimer);
+    beaconWsReconnectTimer = null;
+  }
   if (beaconWs) {
-    beaconWs.close();
+    const ws = beaconWs;
     beaconWs = null;
+    ws.close();
   }
 }
 
@@ -254,10 +295,19 @@ async function sendCoordinates(coords, eventType = 'heartbeat') {
 
   lastPingAtMs = Date.now();
   lastPingAccuracyMeters = payload.accuracyMeters;
+  lastPingCoords = { lat: payload.lat, lng: payload.lng };
+  updateSyncModeBadge();
   setStatusBadge(result.status);
   el('lastBeaconCoords').textContent = `${payload.lat.toFixed(5)}, ${payload.lng.toFixed(5)} (±${Math.round(payload.accuracyMeters || 0)}m)`;
   el('lastBeaconAddress').textContent = result.address?.formattedAddress || 'Reverse-geocoded point saved';
   el('lastBeaconTime').textContent = `Sent ${eventType === 'last_gasp_sos' ? 'LAST-GASP SOS' : 'ping'} at ${new Date(result.ts).toLocaleTimeString()}`;
+
+  const precisionEl = el('beaconPrecisionNote');
+  if (precisionEl) {
+    const precision = classifyLocationPrecision(payload.accuracyMeters);
+    precisionEl.textContent = precision.hint;
+    precisionEl.style.color = precision.isCoarse ? 'var(--accent-amber)' : 'var(--text-secondary)';
+  }
 
   await processPendingCommands(result.pendingCommands);
 }
@@ -286,6 +336,11 @@ async function transmitSingleFix(eventType = 'manual_checkin') {
 }
 
 function clearLocationWatchOnly() {
+  if (pendingRefinementTimer) {
+    clearTimeout(pendingRefinementTimer);
+    pendingRefinementTimer = null;
+  }
+  pendingRefinementCoords = null;
   if (geoWatchHandle) {
     geoWatchHandle.stop();
     geoWatchHandle = null;
@@ -302,6 +357,7 @@ async function startLocationWatch() {
   watchGeneration = generation;
   currentSettings = loadAppSettings();
   updateAccuracyModeBadge(currentSettings);
+  updateSyncModeBadge();
   connectBeaconWebSocket();
 
   commandPollTimer = setInterval(async () => {
@@ -341,24 +397,60 @@ async function startLocationWatch() {
     return;
   }
 
+  const flushCoords = async (coords) => {
+    if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
+    try {
+      await sendCoordinates(coords, overrideIntervalMs ? 'last_gasp_sos' : 'heartbeat');
+    } catch (err) {
+      showError(err.message);
+    }
+  };
+
   const handle = await startHighAccuracyWatch({
     enableHighAccuracy: currentSettings.highAccuracyLocation,
     onPosition: async (_pos, coords) => {
       if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
       const minIntervalMs = overrideIntervalMs || Math.max((deviceInfo?.consent?.intervalSeconds || 300) * 1000, 30_000);
+      const minRefinementIntervalMs = 1_000;
+      const nowMs = Date.now();
       const shouldSend = shouldAcceptFixUpdate({
         lastSentAtMs: lastPingAtMs,
         lastAccuracyMeters: lastPingAccuracyMeters,
         nextAccuracyMeters: coords.accuracyMeters,
-        nowMs: Date.now(),
-        minIntervalMs
+        lastLat: lastPingCoords?.lat ?? null,
+        lastLng: lastPingCoords?.lng ?? null,
+        nextLat: coords.lat,
+        nextLng: coords.lng,
+        nowMs,
+        minIntervalMs,
+        minRefinementIntervalMs
       });
-      if (!shouldSend) return;
-      try {
-        await sendCoordinates(coords, overrideIntervalMs ? 'last_gasp_sos' : 'heartbeat');
-      } catch (err) {
-        showError(err.message);
+      if (!shouldSend) {
+        const isAccuracyImprovement =
+          Number.isFinite(lastPingAccuracyMeters) &&
+          Number.isFinite(coords.accuracyMeters) &&
+          lastPingAccuracyMeters > 25 &&
+          coords.accuracyMeters <= lastPingAccuracyMeters * 0.5;
+        if (isAccuracyImprovement) {
+          pendingRefinementCoords = coords;
+          if (!pendingRefinementTimer) {
+            const delayMs = Math.max(50, minRefinementIntervalMs - (nowMs - lastPingAtMs));
+            pendingRefinementTimer = setTimeout(() => {
+              pendingRefinementTimer = null;
+              const buffered = pendingRefinementCoords;
+              pendingRefinementCoords = null;
+              if (buffered) flushCoords(buffered);
+            }, delayMs);
+          }
+        }
+        return;
       }
+      if (pendingRefinementTimer) {
+        clearTimeout(pendingRefinementTimer);
+        pendingRefinementTimer = null;
+        pendingRefinementCoords = null;
+      }
+      await flushCoords(coords);
     },
     onError: (geoError) => {
       if (generation !== watchGeneration) return;
@@ -533,4 +625,14 @@ initSettingsModal({
 });
 
 updateAccuracyModeBadge(currentSettings);
+updateSyncModeBadge();
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !deviceInfo?.consent?.accepted) return;
+    connectBeaconWebSocket();
+    if (currentSettings.autoWatchLocation && Date.now() - lastPingAtMs >= 15_000) {
+      transmitSingleFix('heartbeat');
+    }
+  });
+}
 connectDevice();

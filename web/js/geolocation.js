@@ -159,13 +159,63 @@ export function extractValidCoordinates(pos) {
   };
 }
 
+export function haversineDistanceMeters(lat1, lng1, lat2, lng2) {
+  const R = 6_371_000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function classifyLocationPrecision(accuracyMeters) {
+  if (!Number.isFinite(accuracyMeters) || accuracyMeters < 0) {
+    return {
+      tier: 'unknown',
+      isCoarse: false,
+      label: 'Accuracy Unreported',
+      hint: 'Browser did not report an accuracy radius for this fix.'
+    };
+  }
+  if (accuracyMeters <= 25) {
+    return {
+      tier: 'exact',
+      isCoarse: false,
+      label: 'Exact GPS Lock',
+      hint: `High-precision fix (±${Math.round(accuracyMeters)}m).`
+    };
+  }
+  if (accuracyMeters <= 100) {
+    return {
+      tier: 'moderate',
+      isCoarse: false,
+      label: 'Assisted / Wi-Fi Fix',
+      hint: `Moderate accuracy (±${Math.round(accuracyMeters)}m). Move outdoors for tighter GPS lock.`
+    };
+  }
+  return {
+    tier: 'coarse',
+    isCoarse: true,
+    label: 'Generic Network / IP Estimate',
+    hint: `Coarse location (±${Math.round(accuracyMeters)}m) — likely OS Wi-Fi/IP fallback instead of satellite GPS. Test on a phone with Precise Location ON.`
+  };
+}
+
 export function shouldAcceptFixUpdate({
   lastSentAtMs = 0,
   lastAccuracyMeters = null,
   nextAccuracyMeters = null,
+  lastLat = null,
+  lastLng = null,
+  nextLat = null,
+  nextLng = null,
   nowMs = Date.now(),
   minIntervalMs = 300_000,
-  minRefinementIntervalMs = 2_000
+  minRefinementIntervalMs = 2_000,
+  minMoveMeters = 25,
+  minMovementIntervalMs = 10_000
 } = {}) {
   if (!lastSentAtMs || nowMs - lastSentAtMs >= minIntervalMs) {
     return true;
@@ -173,14 +223,32 @@ export function shouldAcceptFixUpdate({
   if (nowMs - lastSentAtMs < minRefinementIntervalMs) {
     return false;
   }
+  if (lastAccuracyMeters === null && Number.isFinite(nextAccuracyMeters) && nextAccuracyMeters <= 50) {
+    return true;
+  }
   if (
     Number.isFinite(lastAccuracyMeters) &&
     Number.isFinite(nextAccuracyMeters) &&
-    lastAccuracyMeters > 50 &&
-    nextAccuracyMeters <= 50 &&
-    nextAccuracyMeters < lastAccuracyMeters * 0.5
+    lastAccuracyMeters > 25 &&
+    nextAccuracyMeters <= lastAccuracyMeters * 0.5
   ) {
     return true;
+  }
+  if (
+    nowMs - lastSentAtMs >= minMovementIntervalMs &&
+    Number.isFinite(lastLat) &&
+    Number.isFinite(lastLng) &&
+    Number.isFinite(nextLat) &&
+    Number.isFinite(nextLng)
+  ) {
+    const movedMeters = haversineDistanceMeters(lastLat, lastLng, nextLat, nextLng);
+    const moveThreshold = Math.max(
+      minMoveMeters,
+      (Number.isFinite(nextAccuracyMeters) ? nextAccuracyMeters : 0) * 1.2
+    );
+    if (movedMeters >= moveThreshold) {
+      return true;
+    }
   }
   return false;
 }

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { assertNonPlaceholderSecret } from './config.mjs';
 
 const ENVELOPE_PREFIX = 'v1:';
 const GENESIS_HASH = '0'.repeat(64);
@@ -9,7 +10,7 @@ const GENESIS_HASH = '0'.repeat(64);
  * Loads an existing 256-bit master key from env/disk or provisions a fresh one.
  */
 export async function loadOrCreateMasterKey({ keyFilePath, envSecret = '' } = {}) {
-  const trimmed = String(envSecret || '').trim();
+  const trimmed = assertNonPlaceholderSecret('ECHOTRACE_VAULT_KEY', envSecret);
   if (trimmed) {
     if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
       return Buffer.from(trimmed, 'hex');

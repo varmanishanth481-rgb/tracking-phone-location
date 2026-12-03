@@ -3,18 +3,52 @@ dist/
 
 # Runtime SQLite WAL vault, encryption master key, and backups
 data/
+.vault.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Environment variables & local secrets
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 
-# Node dependencies & logs
+# Certificates, private keys, and local credential files
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+secrets.json
+credentials.json
+*.secrets.json
+*.local.json
+
+# Node dependencies, logs, and Python local venv
 node_modules/
 npm-debug.log*
+.venv/
+venv/
 
-# Firebase client credentials (optional Android/Web configs)
-android/app/google-services.json
+# Firebase & Google Cloud credentials (optional Android/Web/Admin configs)
+**/google-services.json
+GoogleService-Info.plist
+*service-account*.json
+*serviceAccount*.json
+firebase-adminsdk-*.json
+google-credentials*.json
+application_default_credentials.json
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
 
 # OS / Editor artifacts
 .DS_Store

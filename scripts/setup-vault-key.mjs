@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPlaceholderSecret } from '../server/config.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -39,6 +40,7 @@ function formatEnvFile(entries) {
     'DATA_DIR',
     'ECHOTRACE_VAULT_KEY',
     'SESSION_SECRET',
+    'OWNER_KEY',
     'CORS_ORIGINS',
     'REQUIRE_AUTH'
   ];
@@ -88,7 +90,7 @@ export async function provisionVaultEnv({
   const entries = parseEnvEntries(existingRaw);
 
   const prevVaultKey = entries.get('ECHOTRACE_VAULT_KEY') || '';
-  const hasRealPrevKey = Boolean(prevVaultKey && !prevVaultKey.startsWith('replace-with-'));
+  const hasRealPrevKey = Boolean(prevVaultKey && !isPlaceholderSecret(prevVaultKey));
   if (hasRealPrevKey && !force && !passphrase) {
     return {
       updated: false,
@@ -99,13 +101,13 @@ export async function provisionVaultEnv({
   }
 
   const nextVaultKey = passphrase ? String(passphrase).trim() : generateStrongPassphrase(32);
-  if (nextVaultKey.length < 16) {
-    throw new Error('ECHOTRACE_VAULT_KEY must be at least 16 characters.');
+  if (nextVaultKey.length < 16 || isPlaceholderSecret(nextVaultKey)) {
+    throw new Error('ECHOTRACE_VAULT_KEY must be a non-placeholder secret of at least 16 characters.');
   }
   const prevSession = entries.get('SESSION_SECRET') || '';
   const nextSession = sessionSecret
     ? String(sessionSecret).trim()
-    : (prevSession && !prevSession.startsWith('replace-with-') ? prevSession : generateStrongPassphrase(32));
+    : (prevSession && !isPlaceholderSecret(prevSession) ? prevSession : generateStrongPassphrase(32));
 
   let rekeyedRows = 0;
   if (await fileExists(dbFile)) {

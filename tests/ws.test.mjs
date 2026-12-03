@@ -202,6 +202,20 @@ test('Owner WebSocket streams are isolated per authenticated user account', asyn
     await new Promise((r) => setTimeout(r, 80));
     assert.ok(wsA.messages.some((m) => m.type === 'device_created' && m.device?.name === 'Alice WS Phone'));
     assert.equal(wsB.messages.some((m) => m.type === 'device_created'), false);
+
+    // Owner WS also connects cleanly using a short-lived streamToken (cross-origin SSE/WS fallback)
+    const stRes = await fetch(`http://127.0.0.1:${port}/api/auth/stream-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${regA.sessionToken}` }
+    });
+    assert.equal(stRes.status, 200);
+    const { streamToken } = await stRes.json();
+    const wsStreamTok = await connectRawWebSocket({
+      port,
+      pathWithQuery: `/ws/owner?streamToken=${encodeURIComponent(streamToken)}`
+    });
+    assert.ok(wsStreamTok);
+    wsStreamTok.socket.destroy();
   } finally {
     wsA?.socket.destroy();
     wsB?.socket.destroy();

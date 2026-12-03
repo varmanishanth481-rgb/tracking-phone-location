@@ -1,18 +1,9 @@
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createAppServer, ServerMetrics } from './app.mjs';
-import { loadConfig } from './config.mjs';
+import { PROJECT_ROOT, loadConfig, loadEnvFiles } from './config.mjs';
 import { generateToken } from './security.mjs';
 import { RecoveryVaultStore } from './store.mjs';
 
-const envPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.env');
-if (typeof process.loadEnvFile === 'function') {
-  try {
-    process.loadEnvFile(envPath);
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
-}
+loadEnvFiles({ rootDir: PROJECT_ROOT });
 
 const cfg = loadConfig(process.env);
 const ownerKey = cfg.ownerKey || generateToken('own_');
@@ -65,7 +56,10 @@ server.listen(cfg.port, cfg.host, () => {
   console.log(`  Local Dashboard : http://127.0.0.1:${cfg.port}`);
   console.log(`  Mobile Beacon   : http://127.0.0.1:${cfg.port}/beacon`);
   console.log(`  SQLite Vault    : ${cfg.dbFile} (${dbStats.journalMode})`);
-  console.log(`  Owner Key (LAN) : ${ownerKey}`);
+  console.log(`  Owner Key (LAN) : ${cfg.ownerKey ? '[configured via OWNER_KEY env]' : ownerKey}`);
+  if (!cfg.masterKeySecret || !cfg.sessionSecret) {
+    console.log(`  Notice: Using local key fallback. Run "npm run vault:key" to store ECHOTRACE_VAULT_KEY & SESSION_SECRET in .env.`);
+  }
   if (cfg.host === '127.0.0.1') {
     console.log(`  Tip: To pair a real phone on the same Wi-Fi, run with HOST=0.0.0.0\n`);
   }

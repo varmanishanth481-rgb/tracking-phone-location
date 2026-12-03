@@ -452,6 +452,42 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
       headers: { Authorization: `Bearer ${tokenA2}` }
     })).json();
     assert.equal(listA.devices.length, 2);
+
+    // 5. Cross-origin HTTPS login sets SameSite=None; Secure and stream-token authorizes SSE without headers/cookies
+    const crossLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://varmanishanth481-rgb.github.io',
+        'x-forwarded-proto': 'https'
+      },
+      body: JSON.stringify({ identifier: 'usera@example.com', password: 'AlphaPassword123' })
+    });
+    assert.equal(crossLogin.status, 200);
+    const crossCookie = crossLogin.headers.get('set-cookie') || '';
+    assert.ok(crossCookie.includes('SameSite=None'));
+    assert.ok(crossCookie.includes('Secure'));
+
+    const unauthStreamTok = await fetch(`${ctx.baseUrl}/api/auth/stream-token`, { method: 'POST' });
+    assert.equal(unauthStreamTok.status, 403);
+
+    const streamTokRes = await fetch(`${ctx.baseUrl}/api/auth/stream-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA2}` }
+    });
+    assert.equal(streamTokRes.status, 200);
+    const { streamToken } = await streamTokRes.json();
+    assert.ok(streamToken);
+
+    const sseAbort = new AbortController();
+    const sseCross = await fetch(`${ctx.baseUrl}/api/events?streamToken=${encodeURIComponent(streamToken)}`, {
+      signal: sseAbort.signal
+    });
+    assert.equal(sseCross.status, 200);
+    const sseReader = sseCross.body.getReader();
+    const firstChunk = new TextDecoder().decode((await sseReader.read()).value);
+    assert.ok(firstChunk.includes('event: connected'));
+    sseAbort.abort();
   } finally {
     await ctx.close();
   }

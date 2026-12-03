@@ -31,7 +31,7 @@
       </div>
       <div>
         <label class="field-label" for="manualBeaconToken">Beacon Token</label>
-        <input id="manualBeaconToken" class="input" type="password" placeholder="etb_..." />
+        <input id="manualBeaconToken" class="input" type="password" autocomplete="off" placeholder="etb_..." />
       </div>
       <button id="connectManualBtn" class="btn btn-primary" type="button">Connect Beacon</button>
     </section>
@@ -68,6 +68,7 @@
             <div style="font-size: 0.78rem;">Keep this tab open when protecting an active device, or tap Stop anytime.</div>
           </div>
           <div class="row-wrap">
+            <span id="beaconSyncModeBadge" class="badge badge-demo">CHECKING SYNC</span>
             <span id="accuracyModeBadge" class="badge badge-online">HIGH-ACCURACY GPS</span>
             <span id="batteryBadge" class="badge badge-online">Battery: --</span>
           </div>
@@ -83,6 +84,7 @@
           <div id="lastBeaconCoords" class="stat-v" style="font-size: 0.92rem;">Waiting for first GPS fix...</div>
           <div id="lastBeaconAddress" style="font-size: 0.82rem; color: var(--text-secondary);"></div>
           <div id="lastBeaconTime" style="font-size: 0.76rem; color: var(--text-muted);"></div>
+          <div id="beaconPrecisionNote" style="font-size: 0.76rem; color: var(--text-secondary);"></div>
         </div>
 
         <div id="beaconPermissionBanner" class="alert-banner alert-offline hidden" role="alert">

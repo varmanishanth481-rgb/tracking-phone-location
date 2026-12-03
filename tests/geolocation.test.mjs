@@ -10,6 +10,7 @@ import {
   STANDARD_ACCURACY_MAX_AGE_MS,
   buildGeolocationOptions,
   classifyGeolocationError,
+  classifyLocationPrecision,
   extractValidCoordinates,
   requestHighAccuracyPosition,
   shouldAcceptFixUpdate,
@@ -362,4 +363,101 @@ test('requestHighAccuracyPosition and startHighAccuracyWatch honor standard accu
   const stdTimeout = classifyGeolocationError({ code: GEO_ERROR_CODES.TIMEOUT }, { isSecureContext: true, highAccuracy: false });
   assert.equal(stdTimeout.kind, 'timeout');
   assert.equal(stdTimeout.title, 'Location Request Timed Out');
+});
+
+test('shouldAcceptFixUpdate accepts accuracy refinements across 25m-1000m tiers and real movement while classifying precision', () => {
+  const t0 = 1_700_000_000_000;
+
+  // 45m Wi-Fi initial fix followed by 8m exact GPS lock -> accepted
+  assert.equal(
+    shouldAcceptFixUpdate({
+      lastSentAtMs: t0,
+      lastAccuracyMeters: 45,
+      nextAccuracyMeters: 8,
+      nowMs: t0 + 3_000,
+      minIntervalMs: 300_000
+    }),
+    true
+  );
+
+  // 1200m IP/cell estimate followed by 60m Wi-Fi improvement -> accepted
+  assert.equal(
+    shouldAcceptFixUpdate({
+      lastSentAtMs: t0,
+      lastAccuracyMeters: 1200,
+      nextAccuracyMeters: 60,
+      nowMs: t0 + 3_000,
+      minIntervalMs: 300_000
+    }),
+    true
+  );
+
+  // Movement >= 25m after minMovementIntervalMs -> accepted in real time
+  assert.equal(
+    shouldAcceptFixUpdate({
+      lastSentAtMs: t0,
+      lastAccuracyMeters: 10,
+      nextAccuracyMeters: 10,
+      lastLat: 17.444,
+      lastLng: 78.376,
+      nextLat: 17.4445, // ~55m north
+      nextLng: 78.376,
+      nowMs: t0 + 12_000,
+      minIntervalMs: 300_000
+    }),
+    true
+  );
+
+  // Tiny jitter (~2m) within accuracy radius -> throttled
+  assert.equal(
+    shouldAcceptFixUpdate({
+      lastSentAtMs: t0,
+      lastAccuracyMeters: 10,
+      nextAccuracyMeters: 10,
+      lastLat: 17.444,
+      lastLng: 78.376,
+      nextLat: 17.44401,
+      nextLng: 78.37601,
+      nowMs: t0 + 12_000,
+      minIntervalMs: 300_000
+    }),
+    false
+  );
+
+  assert.equal(classifyLocationPrecision(8).isCoarse, false);
+  assert.equal(classifyLocationPrecision(8).tier, 'exact');
+  assert.equal(classifyLocationPrecision(65).tier, 'moderate');
+  assert.equal(classifyLocationPrecision(2400).isCoarse, true);
+  assert.equal(classifyLocationPrecision(2400).tier, 'coarse');
+});
+
+test('static-preview replaces demo seed trail and recoveryZone when real beacon GPS ping arrives', async () => {
+  const backend = createStaticBackend({ storage: createMemoryStorage() });
+  const { devices } = await backend.request('/api/owner/devices');
+  const demo = devices[0];
+  assert.ok(demo.intelligence.hotspots.length > 0);
+
+  await backend.request(`/api/beacon/${demo.id}/ping`, {
+    method: 'POST',
+    headers: { 'x-beacon-token': demo.beaconToken },
+    body: JSON.stringify({
+      lat: 37.4221,
+      lng: -122.0841,
+      accuracyMeters: 7,
+      source: 'web-beacon'
+    })
+  });
+
+  const after = (await backend.request('/api/owner/devices')).devices[0];
+  assert.equal(after.lastLocation.lat, 37.4221);
+  assert.equal(after.trail.length, 1);
+  assert.equal(after.intelligence.hotspots.length, 0);
+  assert.equal(after.recoveryZone.center.lat, 37.4221);
+  assert.ok(after.lastLocation.address.shortLabel.includes('Exact GPS Pin'));
+
+  const rev = await backend.request('/api/geocode/reverse', {
+    method: 'POST',
+    body: JSON.stringify({ lat: 37.4221, lng: -122.0841, label: 'Amphitheatre Pkwy, Mountain View' })
+  });
+  assert.equal(rev.address.shortLabel, 'Amphitheatre Pkwy, Mountain View');
 });

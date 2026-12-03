@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
+import { assertNonPlaceholderSecret } from './config.mjs';
 
 const scryptAsync = promisify(crypto.scrypt);
 const SESSION_COOKIE_NAME = 'echotrace_session';
@@ -40,9 +41,13 @@ export async function verifySecret(candidate, storedHash) {
  */
 export class SessionSigner {
   constructor(signingKey) {
-    this.key = Buffer.isBuffer(signingKey)
-      ? signingKey
-      : crypto.createHash('sha256').update(String(signingKey || crypto.randomBytes(32)), 'utf8').digest();
+    if (Buffer.isBuffer(signingKey)) {
+      this.key = signingKey;
+    } else {
+      const cleaned = assertNonPlaceholderSecret('SESSION_SECRET', signingKey);
+      const material = cleaned || crypto.randomBytes(32);
+      this.key = crypto.createHash('sha256').update(material).digest();
+    }
   }
 
   sign(payload, ttlSeconds = 12 * 3600) {
@@ -97,15 +102,16 @@ export function parseCookies(cookieHeader) {
   return cookies;
 }
 
-export function formatSessionCookie(token, maxAgeSec = 12 * 3600, secure = false) {
+export function formatSessionCookie(token, maxAgeSec = 12 * 3600, secure = false, { crossSite = false } = {}) {
+  const useSameSiteNone = Boolean(secure && crossSite);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    useSameSiteNone ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`
   ];
-  if (secure) parts.push('Secure');
+  if (secure || useSameSiteNone) parts.push('Secure');
   return parts.join('; ');
 }
 

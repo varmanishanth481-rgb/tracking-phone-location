@@ -6,3 +6,9 @@ build/
 *.iml
 captures/
 .cxx/
+google-services.json
+**/google-services.json
+*.jks
+*.keystore
+keystore.properties
+signing.properties

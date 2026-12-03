@@ -75,7 +75,7 @@ function buildSeedDevice() {
     eventType: 'heartbeat',
     source: 'static-sim',
     ts: new Date(now - 9 * 60_000).toISOString(),
-    address: makeAddress(baseLat, baseLng, 'Mindspace Cyber Towers, HITEC City')
+    address: makeAddress(baseLat, baseLng, 'Demo Seed — Mindspace Cyber Towers, HITEC City')
   };
   const pt2 = destinationPoint(baseLat, baseLng, 52, 110);
   const p2 = {
@@ -88,7 +88,7 @@ function buildSeedDevice() {
     eventType: 'heartbeat',
     source: 'static-sim',
     ts: new Date(now - 3 * 60_000).toISOString(),
-    address: makeAddress(pt2.lat, pt2.lng, 'Madhapur Main Rd, Hyderabad')
+    address: makeAddress(pt2.lat, pt2.lng, 'Demo Seed — Madhapur Main Rd, Hyderabad')
   };
 
   return {
@@ -365,7 +365,8 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     if (cleanPath === '/api/geocode/reverse' && method === 'POST') {
       const lat = Number(body.lat);
       const lng = Number(body.lng);
-      return { address: makeAddress(lat, lng, 'Firestore Synced Location') };
+      const customLabel = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : null;
+      return { address: makeAddress(lat, lng, customLabel) };
     }
 
     const devMatch = cleanPath.match(/^\/api\/owner\/devices\/([^/]+)$/);
@@ -660,10 +661,23 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
       const lng = Number(body.lng);
       const ts = new Date().toISOString();
       const eventType = body.eventType || 'heartbeat';
+      const accuracyMeters = Number.isFinite(Number(body.accuracyMeters)) ? Number(body.accuracyMeters) : 15;
+      const customLabel = typeof body.addressLabel === 'string' && body.addressLabel.trim()
+        ? body.addressLabel.trim()
+        : null;
+      const fixLabel = customLabel || (
+        eventType === 'last_gasp_sos'
+          ? `Web Beacon SOS (±${Math.round(accuracyMeters)}m)`
+          : accuracyMeters <= 25
+            ? `Exact GPS Pin (±${Math.round(accuracyMeters)}m)`
+            : accuracyMeters <= 100
+              ? `Assisted GPS Fix (±${Math.round(accuracyMeters)}m)`
+              : `Coarse Network Fix (±${Math.round(accuracyMeters)}m)`
+      );
       const fix = {
         lat,
         lng,
-        accuracyMeters: Number.isFinite(Number(body.accuracyMeters)) ? Number(body.accuracyMeters) : 15,
+        accuracyMeters,
         batteryPct: body.batteryPct ?? null,
         isCharging: body.isCharging ?? null,
         speedMps: body.speedMps ?? null,
@@ -671,11 +685,27 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
         eventType,
         source: body.source || 'web-beacon',
         ts,
-        address: makeAddress(lat, lng, eventType === 'last_gasp_sos' ? 'Web Beacon SOS Pin' : 'Web Beacon Fix')
+        address: makeAddress(lat, lng, fixLabel)
       };
+      const hadOnlySimTrail = (dev.trail || []).every((p) => p.source === 'static-sim');
       dev.lastLocation = fix;
-      dev.trail = dev.retentionMode === 'current_only' ? [fix] : [...(dev.trail || []), fix];
+      dev.trail = dev.retentionMode === 'current_only' || hadOnlySimTrail ? [fix] : [...(dev.trail || []), fix];
+      if (hadOnlySimTrail) {
+        dev.intelligence = { filter: null, hotspots: [] };
+      }
       dev.status = eventType === 'last_gasp_sos' ? 'low_battery_sos' : 'online';
+      dev.recoveryZone = {
+        active: false,
+        center: { lat, lng },
+        mobilityMode: 'stationary',
+        confidence: accuracyMeters <= 25 ? 'high' : 'medium',
+        estimatedSpeedKmh: fix.speedMps ? Number((fix.speedMps * 3.6).toFixed(1)) : 0,
+        bearingDeg: fix.headingDeg ?? null,
+        compassDirection: 'Current Fix',
+        searchRadiusMeters: Math.max(35, Math.round(accuracyMeters)),
+        horizonMinutes: 5,
+        summary: 'Live Web Beacon fix active in Static Preview (browser-local vault).'
+      };
       updateGeofencesState(dev);
 
       const pendingCommands = (dev.commands || []).filter((c) => c.status === 'queued' || c.status === 'queued_static_preview');

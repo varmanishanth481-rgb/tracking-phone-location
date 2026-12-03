@@ -9,6 +9,10 @@ import { STATIC_STORAGE_KEY } from './static-preview.js';
 const shareToken = readRouteToken('token', 'watch');
 let unlockToken = '';
 let watchWs = null;
+let watchReconnectTimer = null;
+let watchPollTimer = null;
+let lastShareLabel = '';
+let lastExpiresAt = '';
 
 const el = (id) => document.getElementById(id);
 
@@ -27,11 +31,14 @@ function renderSharePayload(data) {
   el('watchPinCard').classList.add('hidden');
   el('watchContent').classList.remove('hidden');
 
+  if (data.shareLabel) lastShareLabel = data.shareLabel;
+  if (data.expiresAt) lastExpiresAt = data.expiresAt;
+
   const d = data.device;
   el('watchStatusBadge').className = `badge badge-${d.status}`;
   el('watchStatusBadge').textContent = d.status.replaceAll('_', ' ').toUpperCase();
   el('watchDeviceTitle').textContent = `${d.name} (${d.platform})`;
-  el('watchShareMeta').textContent = `${data.shareLabel} • Expires ${new Date(data.expiresAt).toLocaleString()}`;
+  el('watchShareMeta').textContent = `${lastShareLabel || data.shareLabel} • Expires ${new Date(lastExpiresAt || data.expiresAt).toLocaleString()}`;
 
   el('watchStatusVal').textContent = d.status.replaceAll('_', ' ').toUpperCase();
   const loc = d.lastLocation;
@@ -83,24 +90,60 @@ function renderSharePayload(data) {
   connectWatchWs();
 }
 
+function startWatchFallbackPoll() {
+  if (watchPollTimer || isUsingStaticFallback()) return;
+  watchPollTimer = setInterval(() => {
+    if (watchWs && watchWs.readyState === WebSocket.OPEN) return;
+    loadWatch();
+  }, 10_000);
+}
+
+function stopWatchFallbackPoll() {
+  if (watchPollTimer) {
+    clearInterval(watchPollTimer);
+    watchPollTimer = null;
+  }
+}
+
 function connectWatchWs() {
   if (isUsingStaticFallback()) return;
   if (watchWs) return;
-  const wsUrl = buildWsUrl(`/ws/watch?token=${encodeURIComponent(shareToken)}`);
-  watchWs = new WebSocket(wsUrl);
-  watchWs.addEventListener('message', (evt) => {
+  if (watchReconnectTimer) {
+    clearTimeout(watchReconnectTimer);
+    watchReconnectTimer = null;
+  }
+  const unlockQuery = unlockToken ? `&unlock=${encodeURIComponent(unlockToken)}` : '';
+  const wsUrl = buildWsUrl(`/ws/watch?token=${encodeURIComponent(shareToken)}${unlockQuery}`);
+  const ws = new WebSocket(wsUrl);
+  watchWs = ws;
+  ws.addEventListener('open', () => {
+    stopWatchFallbackPoll();
+  });
+  ws.addEventListener('message', (evt) => {
     try {
       const msg = JSON.parse(evt.data);
       if (msg.device) {
         renderSharePayload({
           locked: false,
-          shareLabel: el('watchShareMeta').textContent.split(' • ')[0],
-          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          shareLabel: lastShareLabel || el('watchShareMeta').textContent.split(' • ')[0],
+          expiresAt: lastExpiresAt || new Date(Date.now() + 3600_000).toISOString(),
           device: msg.device
         });
       }
     } catch {
       // Ignore malformed frames.
+    }
+  });
+  ws.addEventListener('close', () => {
+    if (watchWs === ws) {
+      watchWs = null;
+    }
+    startWatchFallbackPoll();
+    if (!watchReconnectTimer) {
+      watchReconnectTimer = setTimeout(() => {
+        watchReconnectTimer = null;
+        connectWatchWs();
+      }, 5_000);
     }
   });
 }

@@ -165,6 +165,17 @@ function isSecureRequest(req) {
   return Boolean(req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https');
 }
 
+function isCrossOriginRequest(req) {
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host !== host;
+  } catch {
+    return false;
+  }
+}
+
 function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store }) {
   const suppliedKey = req.headers['x-owner-key'];
   if (typeof suppliedKey === 'string' && ownerKey) {
@@ -212,12 +223,44 @@ function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store 
   return { authorized: false, mode: null, ownerUid: null, user: null };
 }
 
-function isWatchUnlocked(req, shareToken, sessionSigner) {
-  const unlockTokenHeader = req.headers['x-watch-unlock'];
-  if (typeof unlockTokenHeader === 'string') {
-    const claims = sessionSigner.verify(unlockTokenHeader);
-    if (claims?.kind === 'watch_unlock' && claims.shareToken === shareToken) {
-      return true;
+function resolveStreamSession(req, url, opts) {
+  const direct = resolveOwnerSession(req, opts);
+  if (direct.authorized) {
+    return direct;
+  }
+  const streamToken = url?.searchParams?.get('streamToken');
+  if (typeof streamToken === 'string' && streamToken) {
+    const claims = opts.sessionSigner.verify(streamToken);
+    if (claims?.kind === 'owner_stream') {
+      if (claims.ownerUid) {
+        const user = opts.store ? opts.store.getUserById(claims.ownerUid) : claims.user;
+        if (!user) {
+          return { authorized: false, mode: null, ownerUid: null, user: null };
+        }
+        return { authorized: true, mode: 'stream-token', ownerUid: user.id, user };
+      }
+      return {
+        authorized: true,
+        mode: 'stream-token',
+        ownerUid: null,
+        user: claims.user || null
+      };
+    }
+  }
+  return { authorized: false, mode: null, ownerUid: null, user: null };
+}
+
+function isWatchUnlocked(req, shareToken, sessionSigner, url = null) {
+  const unlockCandidates = [
+    req.headers['x-watch-unlock'],
+    url?.searchParams?.get('unlock')
+  ];
+  for (const unlockToken of unlockCandidates) {
+    if (typeof unlockToken === 'string' && unlockToken) {
+      const claims = sessionSigner.verify(unlockToken);
+      if (claims?.kind === 'watch_unlock' && claims.shareToken === shareToken) {
+        return true;
+      }
     }
   }
   const cookies = parseCookies(req.headers.cookie);
@@ -284,7 +327,11 @@ export function createAppServer({
   const finderLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 20 });
   const pingLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 120 });
   const authLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 25 });
-  const sessionSigner = new SessionSigner(sessionSecret || store.cryptoVault.key);
+  const fallbackSigningKey = crypto
+    .createHmac('sha256', store.cryptoVault.key)
+    .update('echotrace-session-signer-v1', 'utf8')
+    .digest();
+  const sessionSigner = new SessionSigner(sessionSecret || fallbackSigningKey);
 
   if (!store.metrics) {
     store.metrics = metrics;
@@ -460,7 +507,7 @@ export function createAppServer({
           res,
           201,
           { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req)) }
+          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
         );
       }
 
@@ -480,7 +527,7 @@ export function createAppServer({
           res,
           200,
           { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req)) }
+          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
         );
       }
 
@@ -499,8 +546,25 @@ export function createAppServer({
         });
       }
 
-      if (method === 'GET' && pathname === '/api/events') {
+      if (method === 'POST' && pathname === '/api/auth/stream-token') {
         const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        if (!auth.authorized) {
+          return sendJson(req, res, 403, { error: 'Owner authorization required.', code: 'OWNER_AUTH_REQUIRED' });
+        }
+        const streamToken = sessionSigner.sign(
+          {
+            kind: 'owner_stream',
+            mode: auth.mode,
+            ownerUid: auth.ownerUid,
+            user: auth.user
+          },
+          120
+        );
+        return sendJson(req, res, 200, { streamToken, expiresInSeconds: 120 });
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, { error: 'Owner authorization required for live stream.', code: 'FORBIDDEN' });
         }
@@ -1043,7 +1107,7 @@ export function createAppServer({
       const pathname = decodeURIComponent(url.pathname);
 
       if (pathname === '/ws/owner') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, store });
         if (!auth.authorized) {
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
@@ -1071,7 +1135,7 @@ export function createAppServer({
         const shareToken = url.searchParams.get('token') || '';
         try {
           const share = store.getActiveShareRowOrThrow(shareToken);
-          const unlocked = isWatchUnlocked(req, shareToken, sessionSigner);
+          const unlocked = isWatchUnlocked(req, shareToken, sessionSigner, url);
           if (share.pin_hash && !unlocked) {
             socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
             socket.destroy();
