@@ -44,8 +44,8 @@ const CSP_POLICY = [
   "script-src 'self' https://unpkg.com https://accounts.google.com https://apis.google.com https://www.gstatic.com",
   "style-src 'self' 'unsafe-inline' https://unpkg.com https://accounts.google.com",
   "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com https://unpkg.com https://lh3.googleusercontent.com",
-  "connect-src 'self' ws: wss: https://firestore.googleapis.com https://accounts.google.com https://oauth2.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com",
-  "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com",
+  "connect-src 'self' ws: wss: https://firestore.googleapis.com https://accounts.google.com https://oauth2.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com",
+  "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://*.web.app",
   "frame-ancestors 'self'",
   "base-uri 'self'"
 ].join('; ');

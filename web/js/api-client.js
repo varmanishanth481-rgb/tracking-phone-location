@@ -167,7 +167,7 @@ export function hasSavedGoogleClientIdOverride() {
   return Boolean(getStoredGoogleClientIdRaw());
 }
 
-export function getGoogleClientId() {
+export function getGoogleClientIdOverride() {
   try {
     const search = typeof window !== 'undefined' && window.location ? window.location.search : '';
     const params = new URLSearchParams(search);
@@ -176,7 +176,7 @@ export function getGoogleClientId() {
       const cleaned = stripWrappingQuotes(paramId);
       if (!cleaned) {
         safeLocalStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
-        return getBuildGoogleClientId();
+        return '';
       }
       const check = validateGoogleClientId(cleaned);
       if (check.valid) {
@@ -194,6 +194,27 @@ export function getGoogleClientId() {
     if (check.valid) {
       return check.clientId;
     }
+    return '';
+  }
+  return '';
+}
+
+export function getGoogleClientId() {
+  const overrideId = getGoogleClientIdOverride();
+  if (overrideId) {
+    return overrideId;
+  }
+  try {
+    const search = typeof window !== 'undefined' && window.location ? window.location.search : '';
+    const params = new URLSearchParams(search);
+    const paramId = params.get('google_client_id');
+    if (paramId !== null && stripWrappingQuotes(paramId)) {
+      return '';
+    }
+  } catch {
+    // Ignore URL parsing errors.
+  }
+  if (getStoredGoogleClientIdRaw()) {
     return '';
   }
   return getBuildGoogleClientId();

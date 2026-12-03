@@ -8,7 +8,12 @@ import { createAppServer } from '../server/app.mjs';
 import { loadConfig } from '../server/config.mjs';
 import { generateTotpCode } from '../server/mfa.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
-import { getGoogleClientId, setGoogleClientId, validateGoogleClientId } from '../web/js/api-client.js';
+import {
+  getGoogleClientId,
+  getGoogleClientIdOverride,
+  setGoogleClientId,
+  validateGoogleClientId
+} from '../web/js/api-client.js';
 import { STORAGE_PREFERENCE_KEYS, resetStoragePreferences } from '../web/js/app-settings.js';
 import { createMemoryStorage } from '../web/js/safe-storage.js';
 import { createStaticBackend } from '../web/js/static-preview.js';
@@ -513,5 +518,58 @@ test('Google Client ID validation rejects API keys, secrets, placeholders, and a
   } finally {
     if (prevLocal) Object.defineProperty(globalThis, 'localStorage', prevLocal);
     else delete globalThis.localStorage;
+  }
+});
+
+test('Google Sign-In override precedence, Firebase redirect fallback, and CSP headers stay intact', async () => {
+  const localMem = createMemoryStorage();
+  const prevLocal = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'localStorage', { value: localMem, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'document', {
+    value: {
+      querySelector: (selector) =>
+        selector === 'meta[name="echotrace-google-client-id"]'
+          ? { getAttribute: () => 'build-default.apps.googleusercontent.com' }
+          : null
+    },
+    configurable: true,
+    writable: true
+  });
+
+  try {
+    assert.equal(getGoogleClientIdOverride(), '');
+    assert.equal(getGoogleClientId(), 'build-default.apps.googleusercontent.com');
+
+    setGoogleClientId('override-client.apps.googleusercontent.com');
+    assert.equal(getGoogleClientIdOverride(), 'override-client.apps.googleusercontent.com');
+    assert.equal(getGoogleClientId(), 'override-client.apps.googleusercontent.com');
+
+    setGoogleClientId('');
+    assert.equal(getGoogleClientIdOverride(), '');
+    assert.equal(getGoogleClientId(), 'build-default.apps.googleusercontent.com');
+  } finally {
+    if (prevLocal) Object.defineProperty(globalThis, 'localStorage', prevLocal);
+    else delete globalThis.localStorage;
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else delete globalThis.document;
+  }
+
+  const dashboardJs = await fs.readFile(path.resolve(process.cwd(), 'web/js/dashboard.js'), 'utf8');
+  assert.ok(dashboardJs.includes('getGoogleClientIdOverride'));
+  assert.ok(dashboardJs.includes('getServerGoogleAuthStatus'));
+  assert.ok(dashboardJs.includes('completePendingFirebaseRedirect'));
+  assert.ok(dashboardJs.includes('signInWithRedirect'));
+  assert.ok(dashboardJs.includes('isNotDisplayed'));
+
+  const ctx = await startGoogleAuthTestServer({ requireMfa: true, googleTrustsMfa: false });
+  try {
+    const htmlRes = await fetch(`${ctx.baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes('https://www.googleapis.com'));
+    assert.ok(csp.includes('https://*.web.app'));
+  } finally {
+    await ctx.close();
   }
 });

@@ -7,7 +7,7 @@ import {
   getBuildGoogleClientId,
   getDefaultQrBaseUrl,
   getFirebaseAuthConfig,
-  getGoogleClientId,
+  getGoogleClientIdOverride,
   getRemoteSessionToken,
   getStoredGoogleClientIdRaw,
   hasSavedGoogleClientIdOverride,
@@ -22,7 +22,7 @@ import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './fir
 import { loadAppSettings } from './app-settings.js';
 import { classifyLocationPrecision } from './geolocation.js';
 import { generateQrSvgString } from './qr.js';
-import { safeLocalStorage } from './safe-storage.js';
+import { safeLocalStorage, safeSessionStorage } from './safe-storage.js';
 import { initSettingsModal } from './settings-modal.js';
 import { STATIC_STORAGE_KEY, createStaticBackend } from './static-preview.js';
 
@@ -2061,12 +2061,37 @@ function closeEventStream() {
   }
 }
 
+const FIREBASE_REDIRECT_PENDING_KEY = 'echotrace_fb_redirect_pending';
+
 function getActiveGoogleClientId() {
+  const overrideId = getGoogleClientIdOverride();
+  if (overrideId) {
+    return overrideId;
+  }
   if (!staticBackend && authState.authProviders?.googleClientId) {
     const check = validateGoogleClientId(authState.authProviders.googleClientId);
     if (check.valid) return check.clientId;
   }
-  return getGoogleClientId();
+  return getBuildGoogleClientId();
+}
+
+function getServerGoogleAuthStatus() {
+  if (staticBackend) {
+    return {
+      isStatic: true,
+      serverGoogleEnabled: true,
+      serverClientId: getBuildGoogleClientId() || '',
+      serverFirebaseProjectId: ''
+    };
+  }
+  const rawServerId = authState.authProviders?.googleClientId || '';
+  const serverCheck = rawServerId ? validateGoogleClientId(rawServerId) : { valid: false, clientId: '' };
+  return {
+    isStatic: false,
+    serverGoogleEnabled: Boolean(authState.authProviders?.googleEnabled),
+    serverClientId: serverCheck.valid ? serverCheck.clientId : '',
+    serverFirebaseProjectId: String(authState.authProviders?.firebaseProjectId || '').trim()
+  };
 }
 
 function getActiveFirebaseAuthConfig() {
@@ -2182,18 +2207,73 @@ async function submitGoogleAuthPayload(payload) {
   }
 }
 
-async function signInWithFirebaseGooglePopup(fbCfg) {
-  const [{ initializeApp, getApps }, { getAuth, GoogleAuthProvider, signInWithPopup }] = await Promise.all([
+function formatFirebaseAuthError(err) {
+  const code = String(err?.code || '');
+  const host = typeof window !== 'undefined' ? window.location?.hostname : '';
+  if (code === 'auth/unauthorized-domain') {
+    return `Domain "${host || 'this host'}" is not authorized in Firebase Auth. Add it under Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Google Sign-In is disabled in Firebase Console -> Authentication -> Sign-in method.';
+  }
+  if (code === 'auth/invalid-api-key') {
+    return 'Firebase Web API Key (FIREBASE_API_KEY) is invalid.';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google Sign-In popup was closed before finishing.';
+  }
+  return err?.message || 'Firebase Google Sign-In failed.';
+}
+
+async function getFirebaseAuthInstance(fbCfg) {
+  const [{ initializeApp, getApps }, authMod] = await Promise.all([
     import('https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js'),
     import('https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js')
   ]);
   const existing = getApps().find((a) => a.name === 'echotrace-web-auth');
   const app = existing || initializeApp(fbCfg, 'echotrace-web-auth');
-  const fbAuth = getAuth(app);
-  const provider = new GoogleAuthProvider();
-  const cred = await signInWithPopup(fbAuth, provider);
-  const idToken = await cred.user.getIdToken();
-  await submitGoogleAuthPayload({ idToken });
+  return { fbAuth: authMod.getAuth(app), authMod };
+}
+
+async function completePendingFirebaseRedirect() {
+  if (safeSessionStorage.getItem(FIREBASE_REDIRECT_PENDING_KEY) !== '1') {
+    return false;
+  }
+  const fbCfg = getActiveFirebaseAuthConfig();
+  if (!fbCfg?.apiKey) {
+    safeSessionStorage.removeItem(FIREBASE_REDIRECT_PENDING_KEY);
+    return false;
+  }
+  try {
+    const { fbAuth, authMod } = await getFirebaseAuthInstance(fbCfg);
+    const cred = await authMod.getRedirectResult(fbAuth);
+    safeSessionStorage.removeItem(FIREBASE_REDIRECT_PENDING_KEY);
+    if (!cred?.user) return false;
+    const idToken = await cred.user.getIdToken();
+    await submitGoogleAuthPayload({ idToken });
+    return Boolean(authState.authenticated);
+  } catch (err) {
+    safeSessionStorage.removeItem(FIREBASE_REDIRECT_PENDING_KEY);
+    showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register', message: formatFirebaseAuthError(err) });
+    return true;
+  }
+}
+
+async function signInWithFirebaseGooglePopup(fbCfg) {
+  const { fbAuth, authMod } = await getFirebaseAuthInstance(fbCfg);
+  const provider = new authMod.GoogleAuthProvider();
+  try {
+    const cred = await authMod.signInWithPopup(fbAuth, provider);
+    const idToken = await cred.user.getIdToken();
+    await submitGoogleAuthPayload({ idToken });
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+      safeSessionStorage.setItem(FIREBASE_REDIRECT_PENDING_KEY, '1');
+      await authMod.signInWithRedirect(fbAuth, provider);
+      return;
+    }
+    throw new Error(formatFirebaseAuthError(err));
+  }
 }
 
 function updateGoogleSetupDrawerVisibility({ open = null, preserveInput = false } = {}) {
@@ -2203,7 +2283,6 @@ function updateGoogleSetupDrawerVisibility({ open = null, preserveInput = false 
     else if (open === false) box.classList.add('hidden');
   }
 
-  const isStatic = Boolean(staticBackend);
   const hintEl = el('authGoogleSetupHint');
   const originHintEl = el('authGoogleOriginHint');
   const previewForm = el('authGooglePreviewForm');
@@ -2212,6 +2291,8 @@ function updateGoogleSetupDrawerVisibility({ open = null, preserveInput = false 
   const toggleBtn = el('authToggleGoogleSetupBtn');
   const activeClientId = getActiveGoogleClientId();
   const hasBrowserOverride = hasSavedGoogleClientIdOverride();
+  const serverStatus = getServerGoogleAuthStatus();
+  const isStatic = serverStatus.isStatic;
 
   if (clientInput && !preserveInput) {
     clientInput.value = activeClientId;
@@ -2227,9 +2308,20 @@ function updateGoogleSetupDrawerVisibility({ open = null, preserveInput = false 
     }
   }
   if (hintEl) {
-    hintEl.textContent = isStatic
-      ? 'Use a Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) — or set ECHOTRACE_GOOGLE_CLIENT_ID as a GitHub Actions Repository Variable — or use the Local Google Preview profile below.'
-      : 'Use an active Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) and set GOOGLE_CLIENT_ID (or FIREBASE_PROJECT_ID) in your server .env.';
+    const originLabel = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'this server';
+    if (isStatic) {
+      hintEl.textContent =
+        'Use a Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) — or set ECHOTRACE_GOOGLE_CLIENT_ID as a GitHub Actions Repository Variable — or use the Local Google Preview profile below.';
+    } else if (!serverStatus.serverGoogleEnabled) {
+      hintEl.textContent =
+        `Server status: GOOGLE_CLIENT_ID (and FIREBASE_PROJECT_ID) is not configured on ${originLabel}. Add GOOGLE_CLIENT_ID=<your-web-client-id>.apps.googleusercontent.com to your server environment variables (e.g., Render Dashboard -> Environment or .env) and restart/redeploy so the backend can verify Google ID tokens.`;
+    } else if (hasBrowserOverride && serverStatus.serverClientId && activeClientId !== serverStatus.serverClientId) {
+      hintEl.textContent =
+        `Warning: Your saved browser Client ID differs from the server's GOOGLE_CLIENT_ID (${serverStatus.serverClientId}). Both must match for Google sign-in verification to succeed.`;
+    } else {
+      hintEl.textContent =
+        'Use an active Google Cloud OAuth 2.0 "Web application" Client ID (*.apps.googleusercontent.com) matching GOOGLE_CLIENT_ID (or FIREBASE_PROJECT_ID) on your server.';
+    }
   }
   if (originHintEl && typeof window !== 'undefined' && window.location?.origin) {
     originHintEl.textContent = `Current origin: ${window.location.origin} — Error 401: invalid_client means Google rejected the Client ID (deleted/wrong project, API key/Android ID instead of Web Client ID, or missing Authorized JavaScript origin).`;
@@ -2291,7 +2383,7 @@ async function renderGoogleAuthControls() {
 
   try {
     const gis = await loadGoogleIdentityScript();
-    if (el('authGateSection')?.classList.contains('hidden')) return;
+    if (el('authGateSection')?.classList.contains('hidden') || getActiveGoogleClientId() !== clientId) return;
     if (googleInitializedClientId !== clientId) {
       gis.initialize({
         client_id: clientId,
@@ -2307,6 +2399,7 @@ async function renderGoogleAuthControls() {
       googleInitializedClientId = clientId;
     }
     const activeTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+    const parentWidth = slot.parentElement?.clientWidth || 0;
     slot.replaceChildren();
     gis.renderButton(slot, {
       type: 'standard',
@@ -2314,7 +2407,7 @@ async function renderGoogleAuthControls() {
       size: 'large',
       text: currentAuthTab === 'register' ? 'signup_with' : 'continue_with',
       shape: 'rectangular',
-      width: Math.min(390, Math.max(240, slot.parentElement?.clientWidth || 340))
+      width: parentWidth > 0 ? Math.min(390, Math.max(220, parentWidth)) : 300
     });
     if (slot.childElementCount > 0) {
       slot.classList.remove('hidden');
@@ -2799,17 +2892,35 @@ el('authCancelLocalBtn').addEventListener('click', async () => {
 el('authGoogleBtn')?.addEventListener('click', async () => {
   clearAuthError();
   const clientId = getActiveGoogleClientId();
+  const fbCfg = getActiveFirebaseAuthConfig();
   if (clientId) {
     try {
       const gis = await loadGoogleIdentityScript();
       await renderGoogleAuthControls();
-      gis.prompt();
+      gis.prompt((notification) => {
+        const suppressed =
+          notification?.isNotDisplayed?.() || notification?.isSkippedMoment?.();
+        if (!suppressed) return;
+        if (fbCfg?.apiKey) {
+          signInWithFirebaseGooglePopup(fbCfg).catch((err) => {
+            showAuthError(err.message || 'Firebase Google Sign-In failed.');
+          });
+          return;
+        }
+        const reason = notification?.getNotDisplayedReason?.() || notification?.getSkippedReason?.() || 'suppressed';
+        updateGoogleSetupDrawerVisibility({ open: true });
+        showAuthError(
+          `Google One Tap prompt unavailable (${reason}). Check your Web Client ID and Authorized JavaScript origin (${window.location.origin}) in Google Cloud Console.`
+        );
+      });
       return;
     } catch (err) {
-      showAuthError(err.message);
+      if (!fbCfg?.apiKey) {
+        showAuthError(err.message);
+        return;
+      }
     }
   }
-  const fbCfg = getActiveFirebaseAuthConfig();
   if (fbCfg?.apiKey) {
     try {
       await signInWithFirebaseGooglePopup(fbCfg);
@@ -2845,12 +2956,27 @@ el('authSaveGoogleClientBtn')?.addEventListener('click', async () => {
     el('authGoogleClientIdInput').value = check.clientId;
   }
   await renderGoogleAuthControls();
-  updateGoogleSetupDrawerVisibility({ open: false });
-  if (!staticBackend && !authState.authProviders?.googleClientId) {
-    showToast('Saved browser Client ID. Ensure GOOGLE_CLIENT_ID is also set in your server .env.');
-  } else {
-    showToast('Google OAuth Client ID saved. Click the Google button to sign in.');
+  const serverStatus = getServerGoogleAuthStatus();
+  if (!serverStatus.isStatic && !serverStatus.serverGoogleEnabled) {
+    updateGoogleSetupDrawerVisibility({ open: true });
+    showAuthError(
+      `Saved Client ID in this browser, but the server at ${window.location.origin} still has GOOGLE_CLIENT_ID unset. Set GOOGLE_CLIENT_ID=${check.clientId} in Render Environment Variables (or .env) and redeploy so token verification succeeds.`
+    );
+    return;
   }
+  if (
+    !serverStatus.isStatic &&
+    serverStatus.serverClientId &&
+    check.clientId !== serverStatus.serverClientId
+  ) {
+    updateGoogleSetupDrawerVisibility({ open: true });
+    showAuthError(
+      `Saved browser Client ID differs from the server's GOOGLE_CLIENT_ID (${serverStatus.serverClientId}). Update the server environment variable to match or click Clear Saved ID.`
+    );
+    return;
+  }
+  updateGoogleSetupDrawerVisibility({ open: false });
+  showToast('Google OAuth Client ID saved. Click the Google button to sign in.');
 });
 
 el('authClearGoogleClientBtn')?.addEventListener('click', async () => {
@@ -3322,7 +3448,10 @@ async function activateStaticMode() {
     }
   });
   if (!authState.authenticated) {
-    showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    const handledRedirect = await completePendingFirebaseRedirect();
+    if (!handledRedirect) {
+      showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    }
     return;
   }
   showDashboardShell();
@@ -3363,7 +3492,10 @@ async function init() {
   }
   authState = authJson;
   if (!authState.authenticated) {
-    showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    const handledRedirect = await completePendingFirebaseRedirect();
+    if (!handledRedirect) {
+      showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    }
     return;
   }
 

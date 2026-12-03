@@ -317,10 +317,10 @@ class EchoTraceViewModel @Inject constructor(
     }
 
     private fun resolveEffectiveGoogleClientId(serverClientId: String? = null): String {
-        val fromServer = serverClientId?.trim().orEmpty()
-        if (fromServer.isNotBlank()) return fromServer
         val fromPrefs = prefs.googleClientId.trim()
         if (fromPrefs.isNotBlank()) return fromPrefs
+        val fromServer = serverClientId?.trim().orEmpty()
+        if (fromServer.isNotBlank()) return fromServer
         val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
         return if (resId != 0) runCatching { context.getString(resId).trim() }.getOrDefault("") else ""
     }
