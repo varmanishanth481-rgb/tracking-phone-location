@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { destinationPoint } from '../server/geo.mjs';
 import { RecoveryVaultStore, StoreError } from '../server/store.mjs';
+import { provisionVaultEnv } from '../scripts/setup-vault-key.mjs';
 
 async function createIsolatedStore({ autoSeed = false, legacyVaultFile = null } = {}) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'echotrace-store-'));
@@ -261,5 +262,51 @@ test('Owner accounts support username/email sign-up, login, and strict per-user 
     );
   } finally {
     await ctx.cleanup();
+  }
+});
+
+test('provisionVaultEnv generates strong ECHOTRACE_VAULT_KEY and re-keys existing SQLite vault', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'echotrace-provision-'));
+  const dbFile = path.join(tmpDir, 'echotrace.db');
+  const keyFile = path.join(tmpDir, '.vault.key');
+  const envFile = path.join(tmpDir, '.env');
+  try {
+    const initialStore = await RecoveryVaultStore.create({ dbFile, keyFile, autoSeed: false });
+    const dev = await initialStore.createDevice({ name: 'Encrypted Phone' });
+    await initialStore.recordConsent(dev.id, { accepted: true });
+    await initialStore.recordLocationPing(
+      dev.id,
+      { lat: 17.4442, lng: 78.3769, source: 'android-service', eventType: 'heartbeat' },
+      { geocodeOptions: { offlineOnly: true } }
+    );
+    initialStore.db.close();
+
+    const res = await provisionVaultEnv({ envFile, dbFile, keyFile });
+    assert.equal(res.updated, true);
+    assert.ok(res.vaultKeyLength >= 40);
+    assert.ok(res.rekeyedRows >= 2);
+
+    const envRaw = await fs.readFile(envFile, 'utf8');
+    const keyLine = envRaw.split(/\r?\n/).find((l) => l.startsWith('ECHOTRACE_VAULT_KEY='));
+    const sessionLine = envRaw.split(/\r?\n/).find((l) => l.startsWith('SESSION_SECRET='));
+    assert.ok(keyLine && !keyLine.includes('replace-with-'));
+    assert.ok(sessionLine && !sessionLine.includes('replace-with-'));
+
+    const passphrase = keyLine.slice('ECHOTRACE_VAULT_KEY='.length).trim();
+    const reopened = await RecoveryVaultStore.create({
+      dbFile,
+      keyFile,
+      masterKeySecret: passphrase,
+      autoSeed: false
+    });
+    try {
+      const devices = reopened.listDevices();
+      assert.equal(devices.length, 1);
+      assert.equal(devices[0].lastLocation.lat, 17.4442);
+    } finally {
+      reopened.db.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

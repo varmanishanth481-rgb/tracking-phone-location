@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { detectTelemetryAnomalies, evaluateGeofences } from './analyzer.mjs';
 import { hashSecret, verifySecret } from './auth.mjs';
-import { CryptoVault, GENESIS_HASH } from './crypto-vault.mjs';
+import { CryptoVault, GENESIS_HASH, loadOrCreateMasterKey } from './crypto-vault.mjs';
 import { VaultDatabase } from './db.mjs';
 import {
   buildTrailCsv,
@@ -1470,10 +1470,14 @@ export class RecoveryVaultStore {
   }
 
   /**
-   * Generates a fresh 256-bit master key and atomically re-encrypts all AES-256-GCM envelopes in SQLite.
+   * Generates (or derives from `envSecret`) a 256-bit master key and atomically re-encrypts
+   * all AES-256-GCM envelopes in SQLite.
    */
-  async rekeyVault() {
-    const newKey = crypto.randomBytes(32);
+  async rekeyVault({ envSecret = '' } = {}) {
+    const hasEnvSecret = Boolean(String(envSecret || '').trim());
+    const newKey = hasEnvSecret
+      ? await loadOrCreateMasterKey({ envSecret })
+      : crypto.randomBytes(32);
     const nextVault = new CryptoVault(newKey);
     const nowIso = new Date().toISOString();
     let reEncryptedRows = 0;
@@ -1524,7 +1528,7 @@ export class RecoveryVaultStore {
       }
     });
 
-    if (this.keyFilePath) {
+    if (this.keyFilePath && !hasEnvSecret) {
       await fs.mkdir(path.dirname(this.keyFilePath), { recursive: true });
       const tmpKey = `${this.keyFilePath}.tmp`;
       await fs.writeFile(tmpKey, `${newKey.toString('hex')}\n`, { encoding: 'utf8', mode: 0o600 });

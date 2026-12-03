@@ -1,7 +1,18 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createAppServer, ServerMetrics } from './app.mjs';
 import { loadConfig } from './config.mjs';
 import { generateToken } from './security.mjs';
 import { RecoveryVaultStore } from './store.mjs';
+
+const envPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.env');
+if (typeof process.loadEnvFile === 'function') {
+  try {
+    process.loadEnvFile(envPath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+}
 
 const cfg = loadConfig(process.env);
 const ownerKey = cfg.ownerKey || generateToken('own_');

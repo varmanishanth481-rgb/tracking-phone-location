@@ -62,3 +62,4 @@ GitHub Pages deploys directly from `dist/` via `.github/workflows/deploy-pages.y
 
 - **Static Preview Mode (default on `*.github.io`)**: Runs completely in-browser via `localStorage` across Dashboard, Mobile Beacon, Finder Portal, and Emergency Responder Watch with zero backend 404 errors.
 - **Connected Live Backend Mode**: Set the repository variable `ECHOTRACE_API_URL` (or build with `API_BASE_URL=https://your-server.example.com npm run build`, or open with `?api=https://your-server.example.com`) and configure `CORS_ORIGINS=https://varmanishanth481-rgb.github.io` on the Node backend.
+- **Vault Master Passphrase (`.env`)**: Run `npm run vault:key` (or copy `.env.example` to `.env`) to generate a 256-bit `ECHOTRACE_VAULT_KEY` and `SESSION_SECRET` and re-key any existing local `data/echotrace.db` rows automatically.

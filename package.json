@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "start": "node server/index.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "start": "node --env-file-if-exists=.env server/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "vault:key": "node scripts/setup-vault-key.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
