@@ -1,5 +1,6 @@
-const pathParts = window.location.pathname.split('/').filter(Boolean);
-const finderCode = pathParts[pathParts.length - 1] || '';
+import { buildApiUrl, isNonJsonStaticResponse, readRouteToken } from './api-client.js';
+
+const finderCode = readRouteToken('code', 'found');
 let attachedCoords = null;
 
 const el = (id) => document.getElementById(id);
@@ -11,8 +12,15 @@ function showError(msg) {
 }
 
 async function loadFinderCard() {
+  if (!finderCode) {
+    el('finderLoadingCard').textContent = 'Missing recovery card code in URL.';
+    return;
+  }
   try {
-    const res = await fetch(`/api/finder/${encodeURIComponent(finderCode)}`);
+    const res = await fetch(buildApiUrl(`/api/finder/${encodeURIComponent(finderCode)}`));
+    if (isNonJsonStaticResponse(res)) {
+      throw new Error('Static hosting detected. Open this finder link with a live EchoTrace server (?api=https://your-server).');
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || 'Invalid or expired recovery card.');
@@ -54,7 +62,7 @@ el('finderForm').addEventListener('submit', async (e) => {
   el('submitFinderBtn').disabled = true;
 
   try {
-    const res = await fetch(`/api/finder/${encodeURIComponent(finderCode)}/report`, {
+    const res = await fetch(buildApiUrl(`/api/finder/${encodeURIComponent(finderCode)}/report`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -64,6 +72,9 @@ el('finderForm').addEventListener('submit', async (e) => {
         lng: attachedCoords?.lng ?? null
       })
     });
+    if (isNonJsonStaticResponse(res)) {
+      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server) to submit drop-off notes.');
+    }
     const receipt = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(receipt.error || `Failed (${res.status})`);

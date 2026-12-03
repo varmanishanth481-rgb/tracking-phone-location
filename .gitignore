@@ -1,3 +1,6 @@
+# Compiled static frontend output
+dist/
+
 # Runtime SQLite WAL vault, encryption master key, and backups
 data/
 

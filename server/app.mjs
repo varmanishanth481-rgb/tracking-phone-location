@@ -1006,8 +1006,9 @@ export function createAppServer({
       if (method === 'GET' && /^\/watch\/[^/]+$/.test(pathname)) {
         return await serveStaticFile(req, res, webDir, 'watch.html');
       }
-      if (method === 'GET' && (pathname.startsWith('/css/') || pathname.startsWith('/js/'))) {
-        return await serveStaticFile(req, res, webDir, pathname.slice(1));
+      const staticAssetMatch = pathname.match(/^(?:\/(?:beacon|found|watch))?\/((?:css|js)\/.+)$/);
+      if (method === 'GET' && staticAssetMatch) {
+        return await serveStaticFile(req, res, webDir, staticAssetMatch[1]);
       }
 
       return sendJson(req, res, 404, { error: 'Route not found.', code: 'NOT_FOUND' });

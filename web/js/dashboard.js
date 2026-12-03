@@ -1,5 +1,13 @@
+import {
+  buildApiUrl,
+  getApiBase,
+  getDefaultQrBaseUrl,
+  isNonJsonStaticResponse,
+  setApiBase
+} from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
 import { generateQrSvgString } from './qr.js';
+import { createStaticBackend } from './static-preview.js';
 
 const el = (id) => document.getElementById(id);
 
@@ -7,6 +15,7 @@ let devices = [];
 let selectedDeviceId = null;
 let firestoreOverridePoint = null;
 let authState = { authenticated: false, mode: null, requireAuth: true, hasRegisteredUsers: false, user: null };
+let staticBackend = null;
 let eventSource = null;
 let mapMode = typeof window.L === 'object' ? 'street' : 'radar';
 let leafletMap = null;
@@ -16,7 +25,7 @@ let activeOverlayLayer = null;
 let mountedMapMode = null;
 let tileErrorCount = 0;
 let osmTileVerified = false;
-let qrBaseOrigin = window.location.origin;
+let qrBaseOrigin = getDefaultQrBaseUrl();
 
 const MAP_BASEMAPS = {
   street: [
@@ -144,13 +153,20 @@ function renderSvgInto(container, svgString) {
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
+  if (staticBackend) {
+    return staticBackend.request(url, options);
+  }
+  const fetchOptions = {
     ...options,
     headers: {
       'Content-Type': 'application/json',
       ...(options.headers || {})
     }
-  });
+  };
+  if (getApiBase() && !fetchOptions.credentials) {
+    fetchOptions.credentials = 'include';
+  }
+  const res = await fetch(buildApiUrl(url), fetchOptions);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `HTTP ${res.status}`);
@@ -1409,29 +1425,20 @@ el('saveRetentionBtn').addEventListener('click', async () => {
   showToast(`Retention policy set to ${el('retentionSelect').value}.`);
 });
 
-el('exportDataBtn').addEventListener('click', () => {
+function triggerDeviceExport(format) {
   const device = getSelectedDevice();
   if (!device) return;
-  window.location.href = `/api/owner/devices/${encodeURIComponent(device.id)}/export?format=json`;
-});
+  if (staticBackend) {
+    staticBackend.downloadExport(device, format);
+    return;
+  }
+  window.location.href = buildApiUrl(`/api/owner/devices/${encodeURIComponent(device.id)}/export?format=${format}`);
+}
 
-el('exportGeoJsonBtn').addEventListener('click', () => {
-  const device = getSelectedDevice();
-  if (!device) return;
-  window.location.href = `/api/owner/devices/${encodeURIComponent(device.id)}/export?format=geojson`;
-});
-
-el('exportGpxBtn').addEventListener('click', () => {
-  const device = getSelectedDevice();
-  if (!device) return;
-  window.location.href = `/api/owner/devices/${encodeURIComponent(device.id)}/export?format=gpx`;
-});
-
-el('exportCsvBtn').addEventListener('click', () => {
-  const device = getSelectedDevice();
-  if (!device) return;
-  window.location.href = `/api/owner/devices/${encodeURIComponent(device.id)}/export?format=csv`;
-});
+el('exportDataBtn').addEventListener('click', () => triggerDeviceExport('json'));
+el('exportGeoJsonBtn').addEventListener('click', () => triggerDeviceExport('geojson'));
+el('exportGpxBtn').addEventListener('click', () => triggerDeviceExport('gpx'));
+el('exportCsvBtn').addEventListener('click', () => triggerDeviceExport('csv'));
 
 el('rekeyVaultBtn').addEventListener('click', async () => {
   try {
@@ -1657,13 +1664,17 @@ function showDashboardShell() {
   el('openNewDeviceBtn').classList.remove('hidden');
   el('accountControlBar').classList.remove('hidden');
 
+  const isStatic = authState.mode === 'static';
   const isLoopback = authState.mode === 'loopback';
-  const label = isLoopback
-    ? 'Local Mode'
-    : (authState.user?.displayName || authState.user?.username || 'Owner');
+  const label = isStatic
+    ? 'Static Preview'
+    : isLoopback
+      ? 'Local Mode'
+      : (authState.user?.displayName || authState.user?.username || 'Owner');
   el('accountIdentityBadge').textContent = label;
-  el('openAuthGateBtn').classList.toggle('hidden', !isLoopback);
-  el('signOutBtn').classList.toggle('hidden', isLoopback);
+  el('openAuthGateBtn').textContent = isStatic ? 'Connect Server' : 'Sign In / Sign Up';
+  el('openAuthGateBtn').classList.toggle('hidden', !isLoopback && !isStatic);
+  el('signOutBtn').classList.toggle('hidden', isLoopback || isStatic);
 }
 
 function handleSessionExpired() {
@@ -1679,7 +1690,11 @@ function handleSessionExpired() {
 
 function connectEventStream() {
   closeEventStream();
-  const source = new EventSource('/api/events');
+  if (staticBackend) {
+    el('sseStatusText').textContent = 'Static Preview Active';
+    return;
+  }
+  const source = new EventSource(buildApiUrl('/api/events'), getApiBase() ? { withCredentials: true } : undefined);
   eventSource = source;
   source.addEventListener('connected', () => {
     el('sseStatusText').textContent = 'Live Recovery Stream Active';
@@ -1727,6 +1742,14 @@ el('switchToRegisterBtn').addEventListener('click', () => setAuthTab('register')
 el('switchToLoginBtn').addEventListener('click', () => setAuthTab('login'));
 
 el('openAuthGateBtn').addEventListener('click', () => {
+  if (authState.mode === 'static') {
+    const current = getApiBase();
+    const next = window.prompt('Enter EchoTrace backend server URL (e.g. https://your-server.example.com), or leave blank for Static Preview:', current);
+    if (next === null) return;
+    setApiBase(next);
+    window.location.reload();
+    return;
+  }
   showAuthGate({
     mode: authState.hasRegisteredUsers ? 'login' : 'register',
     allowCancelLocal: authState.mode === 'loopback'
@@ -1887,7 +1910,25 @@ async function init() {
   renderChecklist();
   updateFirestoreCurlPreview();
 
-  authState = await apiFetch('/api/auth/me');
+  const authRes = await fetch(buildApiUrl('/api/auth/me'), {
+    headers: { 'Content-Type': 'application/json' },
+    credentials: getApiBase() ? 'include' : 'same-origin'
+  });
+
+  if (!getApiBase() && isNonJsonStaticResponse(authRes)) {
+    staticBackend = createStaticBackend();
+    authState = { authenticated: true, mode: 'static', requireAuth: false, hasRegisteredUsers: false, user: null };
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast('Static GitHub Pages Mode active — interactive demo vault loaded.');
+    return;
+  }
+
+  const authJson = await authRes.json().catch(() => ({}));
+  if (!authRes.ok) {
+    throw new Error(authJson.error || `HTTP ${authRes.status}`);
+  }
+  authState = authJson;
   if (!authState.authenticated) {
     showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
     return;

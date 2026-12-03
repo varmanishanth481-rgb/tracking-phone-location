@@ -1,3 +1,5 @@
+import { buildApiUrl, buildWsUrl, isNonJsonStaticResponse } from './api-client.js';
+
 const params = new URLSearchParams(window.location.search);
 let deviceId = params.get('id') || '';
 let beaconToken = params.get('token') || '';
@@ -30,7 +32,7 @@ function setStatusBadge(status) {
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -38,6 +40,9 @@ async function apiFetch(url, options = {}) {
       ...(options.headers || {})
     }
   });
+  if (isNonJsonStaticResponse(res)) {
+    throw new Error('Static hosting detected. Connect a live EchoTrace server via ?api=https://your-server.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
@@ -118,8 +123,7 @@ async function processPendingCommands(commands) {
 
 function connectBeaconWebSocket() {
   if (beaconWs || !deviceId || !beaconToken) return;
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${proto}//${window.location.host}/ws/beacon?id=${encodeURIComponent(deviceId)}&token=${encodeURIComponent(beaconToken)}`;
+  const wsUrl = buildWsUrl(`/ws/beacon?id=${encodeURIComponent(deviceId)}&token=${encodeURIComponent(beaconToken)}`);
   beaconWs = new WebSocket(wsUrl);
 
   beaconWs.addEventListener('message', (evt) => {

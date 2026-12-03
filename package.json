@@ -4,6 +4,7 @@
   "description": "Consent-first cross-platform lost phone recovery command center, reverse-geocoding engine, dead-reckoning offline predictor, Lock-Screen QR finder drop-off, Android Kotlin service, and Firebase Firestore integration.",
   "type": "module",
   "scripts": {
+    "build": "node scripts/build.mjs",
     "start": "node server/index.mjs",
     "test": "node --test tests/*.test.mjs"
   },

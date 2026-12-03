@@ -21,7 +21,7 @@ export function loadConfig(env = process.env) {
     keyFile: env.KEY_FILE || path.join(dataDir, '.vault.key'),
     masterKeySecret: env.ECHOTRACE_VAULT_KEY || '',
     ownerKey: env.OWNER_KEY || '',
-    webDir: path.join(PROJECT_ROOT, 'web'),
+    webDir: env.WEB_DIR ? path.resolve(env.WEB_DIR) : path.join(PROJECT_ROOT, 'web'),
     watchdogIntervalMs: Math.max(5_000, Number(env.WATCHDOG_INTERVAL_MS || 30_000)),
     allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === 'true',
     offlineOnlyGeocode: env.OFFLINE_GEOCODE === 'true',

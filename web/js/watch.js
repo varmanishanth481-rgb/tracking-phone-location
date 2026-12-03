@@ -1,5 +1,6 @@
-const parts = window.location.pathname.split('/').filter(Boolean);
-const shareToken = parts[parts.length - 1] || '';
+import { buildApiUrl, buildWsUrl, isNonJsonStaticResponse, readRouteToken } from './api-client.js';
+
+const shareToken = readRouteToken('token', 'watch');
 let unlockToken = '';
 let watchWs = null;
 
@@ -78,8 +79,7 @@ function renderSharePayload(data) {
 
 function connectWatchWs() {
   if (watchWs) return;
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${proto}//${window.location.host}/ws/watch?token=${encodeURIComponent(shareToken)}`;
+  const wsUrl = buildWsUrl(`/ws/watch?token=${encodeURIComponent(shareToken)}`);
   watchWs = new WebSocket(wsUrl);
   watchWs.addEventListener('message', (evt) => {
     try {
@@ -99,9 +99,16 @@ function connectWatchWs() {
 }
 
 async function loadWatch() {
+  if (!shareToken) {
+    el('watchLoadingCard').textContent = 'Missing responder share token in URL.';
+    return;
+  }
   try {
     const headers = unlockToken ? { 'x-watch-unlock': unlockToken } : {};
-    const res = await fetch(`/api/watch/${encodeURIComponent(shareToken)}`, { headers });
+    const res = await fetch(buildApiUrl(`/api/watch/${encodeURIComponent(shareToken)}`), { headers });
+    if (isNonJsonStaticResponse(res)) {
+      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server) to view live responder shares.');
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     renderSharePayload(data);
@@ -114,11 +121,14 @@ el('watchPinForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   el('watchPinError').classList.add('hidden');
   try {
-    const res = await fetch(`/api/watch/${encodeURIComponent(shareToken)}/unlock`, {
+    const res = await fetch(buildApiUrl(`/api/watch/${encodeURIComponent(shareToken)}/unlock`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin: el('watchPinInput').value })
     });
+    if (isNonJsonStaticResponse(res)) {
+      throw new Error('Static hosting detected. Connect a live EchoTrace server (?api=https://your-server).');
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Unlock failed.');
     unlockToken = data.unlockToken || '';

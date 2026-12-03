@@ -45,3 +45,17 @@ Run the full automated unit & integration test suite:
 ```bash
 npm test
 ```
+
+Compile the frontend into the static `dist/` directory:
+
+```bash
+npm run build
+```
+
+Serve the compiled static output directory locally with the Node backend:
+
+```bash
+WEB_DIR=dist npm start
+```
+
+GitHub Pages deploys directly from `dist/` via `.github/workflows/deploy-pages.yml` (`actions/upload-pages-artifact` -> `path: ./dist`). In GitHub repository **Settings → Pages**, ensure **Build and deployment → Source** is set to **GitHub Actions**.
