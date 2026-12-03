@@ -72,6 +72,7 @@ data class EchoTraceUiState(
     val pairedFinderCode: String = "",
     val ownerReturnNote: String = "",
     val autoStartOnBoot: Boolean = true,
+    val highAccuracyLocation: Boolean = true,
     val consentAccepted: Boolean = false,
     val consentAcceptedAtMs: Long = 0L,
     val retentionMode: RetentionMode = RetentionMode.TRAIL_24H,
@@ -161,13 +162,17 @@ class EchoTraceViewModel @Inject constructor(
             pairedFinderCode = prefs.pairedFinderCode,
             ownerReturnNote = prefs.ownerReturnNote,
             autoStartOnBoot = prefs.autoStartOnBoot,
+            highAccuracyLocation = prefs.highAccuracyLocation,
             consentAccepted = consentManager.hasExplicitConsent(),
             consentAcceptedAtMs = consentManager.getAcceptedTimestampMs(),
             retentionMode = consentManager.getRetentionMode(),
             intervalSeconds = consentManager.getIntervalSeconds(),
             firebaseConfigured = consentManager.isFirebaseConfigured(),
             firebaseUid = consentManager.currentFirebaseUid(),
-            locationPermission = LocationPermissionHelper.checkCurrentUiState(context),
+            locationPermission = LocationPermissionHelper.checkCurrentUiState(
+                context,
+                highAccuracyEnabled = prefs.highAccuracyLocation
+            ),
             serviceState = stateHolder.state.value.copy(queuedOfflineCount = offlineQueue.size()),
             checklistState = prefs.getChecklistMap(),
             fsProjectId = prefs.firebaseProjectId,
@@ -188,6 +193,7 @@ class EchoTraceViewModel @Inject constructor(
                 pairedFinderCode = prefs.pairedFinderCode,
                 ownerReturnNote = prefs.ownerReturnNote,
                 autoStartOnBoot = prefs.autoStartOnBoot,
+                highAccuracyLocation = prefs.highAccuracyLocation,
                 consentAccepted = consentManager.hasExplicitConsent(),
                 consentAcceptedAtMs = consentManager.getAcceptedTimestampMs(),
                 retentionMode = consentManager.getRetentionMode(),
@@ -250,6 +256,83 @@ class EchoTraceViewModel @Inject constructor(
     fun setAutoStartOnBoot(enabled: Boolean) {
         prefs.autoStartOnBoot = enabled
         syncPrefsSnapshot()
+    }
+
+    fun setHighAccuracyLocation(enabled: Boolean) {
+        prefs.highAccuracyLocation = enabled
+        val updatedPerm = LocationPermissionHelper.checkCurrentUiState(
+            context,
+            previousPermanentlyDenied = _uiState.value.locationPermission.permanentlyDenied,
+            highAccuracyEnabled = enabled
+        )
+        _uiState.update {
+            it.copy(
+                highAccuracyLocation = enabled,
+                locationPermission = updatedPerm
+            )
+        }
+        if (!enabled) {
+            stateHolder.update {
+                if (it.lastError?.contains("Approximate", ignoreCase = true) == true) {
+                    it.copy(lastError = null)
+                } else {
+                    it
+                }
+            }
+        }
+        if (stateHolder.state.value.isRunning) {
+            startServiceAction(LocationTrackerService.ACTION_RELOAD_LOCATION_SETTINGS)
+        }
+        setMessage(
+            if (enabled) "High-accuracy GPS location enabled."
+            else "Standard (battery-saving) location enabled."
+        )
+    }
+
+    fun resetStoragePreferences(clearAllLocalData: Boolean = false) {
+        if (clearAllLocalData) {
+            if (stateHolder.state.value.isRunning) {
+                startServiceAction(LocationTrackerService.ACTION_STOP_SHARING)
+            }
+            consentManager.revokeConsent()
+            offlineQueue.clear()
+            wsManager.disconnectBeacon()
+            wsManager.disconnectOwner()
+            stateHolder.update { it.copy(queuedOfflineCount = 0, lastError = null) }
+        }
+
+        prefs.resetStoragePreferences(clearPairingAndSession = clearAllLocalData)
+        val updatedPerm = LocationPermissionHelper.checkCurrentUiState(
+            context,
+            previousPermanentlyDenied = _uiState.value.locationPermission.permanentlyDenied,
+            highAccuracyEnabled = prefs.highAccuracyLocation
+        )
+        syncPrefsSnapshot()
+        _uiState.update { st ->
+            st.copy(
+                locationPermission = updatedPerm,
+                fsProjectId = prefs.firebaseProjectId,
+                fsUid = prefs.firebaseUid,
+                fsApiKey = prefs.firebaseApiKey,
+                fsIdToken = prefs.firebaseIdToken,
+                isAuthenticated = if (clearAllLocalData) false else st.isAuthenticated,
+                authMode = if (clearAllLocalData) null else st.authMode,
+                currentUser = if (clearAllLocalData) null else st.currentUser,
+                devices = if (clearAllLocalData) emptyList() else st.devices,
+                selectedDeviceId = if (clearAllLocalData) null else st.selectedDeviceId,
+                auditVerification = if (clearAllLocalData) null else st.auditVerification,
+                metricsSummary = if (clearAllLocalData) null else st.metricsSummary,
+                firestorePreviewFix = if (clearAllLocalData) null else st.firestorePreviewFix
+            )
+        }
+        if (stateHolder.state.value.isRunning && !clearAllLocalData) {
+            startServiceAction(LocationTrackerService.ACTION_RELOAD_LOCATION_SETTINGS)
+        }
+        setMessage(
+            if (clearAllLocalData) "Cleared all local preferences, pairing credentials, and cached pings."
+            else "Storage preferences reset to factory defaults."
+        )
+        refreshServerAndDevices()
     }
 
     private fun handleOwnerApiError(err: Throwable, prefix: String) {
@@ -581,7 +664,8 @@ class EchoTraceViewModel @Inject constructor(
         }
         val permState = LocationPermissionHelper.checkCurrentUiState(
             context,
-            previousPermanentlyDenied = _uiState.value.locationPermission.permanentlyDenied
+            previousPermanentlyDenied = _uiState.value.locationPermission.permanentlyDenied,
+            highAccuracyEnabled = _uiState.value.highAccuracyLocation
         )
         reportPermissionDenied(permState)
         return false

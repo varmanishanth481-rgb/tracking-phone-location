@@ -31,9 +31,11 @@ data class LocationPermissionUiState(
 
 object LocationPermissionHelper {
     const val HIGH_ACCURACY_PRIORITY = Priority.PRIORITY_HIGH_ACCURACY
+    const val BALANCED_ACCURACY_PRIORITY = Priority.PRIORITY_BALANCED_POWER_ACCURACY
     const val MIN_UPDATE_INTERVAL_MS = 15_000L
     const val SOS_INTERVAL_MS = 30_000L
     const val SINGLE_FIX_MAX_AGE_MS = 0L
+    const val BALANCED_FIX_MAX_AGE_MS = 60_000L
     const val SINGLE_FIX_DURATION_MS = 15_000L
 
     fun evaluateAccessLevel(fineGranted: Boolean, coarseGranted: Boolean): LocationAccessLevel {
@@ -44,11 +46,17 @@ object LocationPermissionHelper {
         }
     }
 
-    fun buildDenialMessage(accessLevel: LocationAccessLevel, permanentlyDenied: Boolean): String? {
+    fun buildDenialMessage(
+        accessLevel: LocationAccessLevel,
+        permanentlyDenied: Boolean,
+        highAccuracyEnabled: Boolean = true
+    ): String? {
         return when (accessLevel) {
             LocationAccessLevel.PRECISE_GRANTED -> null
             LocationAccessLevel.COARSE_ONLY -> {
-                if (permanentlyDenied) {
+                if (!highAccuracyEnabled) {
+                    null
+                } else if (permanentlyDenied) {
                     "Only Approximate location is allowed. Open App Settings and enable Precise location for high-accuracy GPS recovery."
                 } else {
                     "Only Approximate location is granted. Enable Precise location so EchoTrace can acquire high-accuracy GPS fixes."
@@ -69,7 +77,8 @@ object LocationPermissionHelper {
         coarseGranted: Boolean,
         notificationsGranted: Boolean,
         shouldShowFineRationale: Boolean,
-        hasPromptedBefore: Boolean
+        hasPromptedBefore: Boolean,
+        highAccuracyEnabled: Boolean = true
     ): LocationPermissionUiState {
         val level = evaluateAccessLevel(fineGranted, coarseGranted)
         val permanentlyDenied = level != LocationAccessLevel.PRECISE_GRANTED &&
@@ -79,7 +88,7 @@ object LocationPermissionHelper {
             accessLevel = level,
             notificationsGranted = notificationsGranted,
             permanentlyDenied = permanentlyDenied,
-            denialMessage = buildDenialMessage(level, permanentlyDenied)
+            denialMessage = buildDenialMessage(level, permanentlyDenied, highAccuracyEnabled)
         )
     }
 
@@ -91,21 +100,28 @@ object LocationPermissionHelper {
         }
     }
 
-    fun buildHighAccuracyLocationRequest(intervalMs: Long): LocationRequest {
+    fun buildLocationRequest(intervalMs: Long, highAccuracy: Boolean = true): LocationRequest {
         val safeInterval = intervalMs.coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
         val minUpdateInterval = (safeInterval / 2L).coerceAtLeast(MIN_UPDATE_INTERVAL_MS)
-        return LocationRequest.Builder(HIGH_ACCURACY_PRIORITY, safeInterval)
+        val priority = if (highAccuracy) HIGH_ACCURACY_PRIORITY else BALANCED_ACCURACY_PRIORITY
+        return LocationRequest.Builder(priority, safeInterval)
             .setMinUpdateIntervalMillis(minUpdateInterval)
             .setGranularity(Granularity.GRANULARITY_PERMISSION_LEVEL)
-            .setWaitForAccurateLocation(true)
+            .setWaitForAccurateLocation(highAccuracy)
             .build()
     }
 
-    fun buildCurrentLocationRequest(): CurrentLocationRequest {
+    fun buildHighAccuracyLocationRequest(intervalMs: Long): LocationRequest {
+        return buildLocationRequest(intervalMs, highAccuracy = true)
+    }
+
+    fun buildCurrentLocationRequest(highAccuracy: Boolean = true): CurrentLocationRequest {
+        val priority = if (highAccuracy) HIGH_ACCURACY_PRIORITY else BALANCED_ACCURACY_PRIORITY
+        val maxAge = if (highAccuracy) SINGLE_FIX_MAX_AGE_MS else BALANCED_FIX_MAX_AGE_MS
         return CurrentLocationRequest.Builder()
-            .setPriority(HIGH_ACCURACY_PRIORITY)
+            .setPriority(priority)
             .setGranularity(Granularity.GRANULARITY_PERMISSION_LEVEL)
-            .setMaxUpdateAgeMillis(SINGLE_FIX_MAX_AGE_MS)
+            .setMaxUpdateAgeMillis(maxAge)
             .setDurationMillis(SINGLE_FIX_DURATION_MS)
             .build()
     }
@@ -145,7 +161,8 @@ object LocationPermissionHelper {
 
     fun checkCurrentUiState(
         context: Context,
-        previousPermanentlyDenied: Boolean = false
+        previousPermanentlyDenied: Boolean = false,
+        highAccuracyEnabled: Boolean = true
     ): LocationPermissionUiState {
         val level = checkAccessLevel(context)
         val permanentlyDenied = if (level == LocationAccessLevel.PRECISE_GRANTED) {
@@ -157,7 +174,7 @@ object LocationPermissionHelper {
             accessLevel = level,
             notificationsGranted = isNotificationsGranted(context),
             permanentlyDenied = permanentlyDenied,
-            denialMessage = buildDenialMessage(level, permanentlyDenied)
+            denialMessage = buildDenialMessage(level, permanentlyDenied, highAccuracyEnabled)
         )
     }
 }

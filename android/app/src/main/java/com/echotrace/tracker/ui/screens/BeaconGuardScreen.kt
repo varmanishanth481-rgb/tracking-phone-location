@@ -57,6 +57,7 @@ fun BeaconGuardScreen(
     locationPermission: LocationPermissionUiState,
     onRequestPermissions: ((() -> Unit)?) -> Unit,
     onOpenAppSettings: () -> Unit,
+    onOpenSettingsModal: () -> Unit = {},
     onOpenMaps: (Double, Double) -> Unit
 ) {
     val scroll = rememberScrollState()
@@ -78,7 +79,7 @@ fun BeaconGuardScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!locationPermission.hasPreciseLocation) {
+        if (!locationPermission.hasPreciseLocation && (state.highAccuracyLocation || locationPermission.accessLevel == LocationAccessLevel.DENIED)) {
             val isBlocked = locationPermission.accessLevel == LocationAccessLevel.DENIED
             val bannerColor = if (isBlocked && locationPermission.permanentlyDenied) EchoColors.Crimson else EchoColors.Amber
             Surface(
@@ -133,6 +134,9 @@ fun BeaconGuardScreen(
                             OutlinedButton(onClick = onOpenAppSettings) {
                                 Text("Open App Settings", color = EchoColors.TextPrimary)
                             }
+                        }
+                        OutlinedButton(onClick = onOpenSettingsModal) {
+                            Text("Manage Permissions", color = EchoColors.TextPrimary)
                         }
                     }
                 }

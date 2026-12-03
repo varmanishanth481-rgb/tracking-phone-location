@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,6 +55,7 @@ import com.echotrace.tracker.ui.screens.BeaconGuardScreen
 import com.echotrace.tracker.ui.screens.OwnerRadarScreen
 import com.echotrace.tracker.ui.screens.PrivacyTriageScreen
 import com.echotrace.tracker.ui.screens.QrFinderScreen
+import com.echotrace.tracker.ui.screens.SettingsModal
 import com.echotrace.tracker.ui.theme.EchoColors
 import com.echotrace.tracker.ui.theme.EchoTraceTheme
 import com.echotrace.tracker.ui.theme.StatusPill
@@ -92,7 +94,8 @@ class MainActivity : ComponentActivity() {
             coarseGranted = coarse,
             notificationsGranted = notif,
             shouldShowFineRationale = showRationale,
-            hasPromptedBefore = hasPromptedLocation
+            hasPromptedBefore = hasPromptedLocation,
+            highAccuracyEnabled = viewModel.uiState.value.highAccuracyLocation
         )
         locationPermissionState = resolved
         viewModel.updateLocationPermissionState(resolved)
@@ -146,7 +149,8 @@ class MainActivity : ComponentActivity() {
     private fun refreshPermissionState() {
         val updated = LocationPermissionHelper.checkCurrentUiState(
             this,
-            previousPermanentlyDenied = locationPermissionState.permanentlyDenied
+            previousPermanentlyDenied = locationPermissionState.permanentlyDenied,
+            highAccuracyEnabled = viewModel.uiState.value.highAccuracyLocation
         )
         locationPermissionState = updated
         viewModel.updateLocationPermissionState(updated)
@@ -155,9 +159,10 @@ class MainActivity : ComponentActivity() {
     private fun requestRequiredPermissions(onGranted: (() -> Unit)? = null) {
         val current = LocationPermissionHelper.checkCurrentUiState(
             this,
-            previousPermanentlyDenied = locationPermissionState.permanentlyDenied
+            previousPermanentlyDenied = locationPermissionState.permanentlyDenied,
+            highAccuracyEnabled = viewModel.uiState.value.highAccuracyLocation
         )
-        if (current.hasPreciseLocation) {
+        if (current.hasPreciseLocation && current.notificationsGranted) {
             locationPermissionState = current
             viewModel.updateLocationPermissionState(current)
             onGranted?.invoke()
@@ -216,6 +221,7 @@ private fun EchoTraceRootApp(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showSettingsModal by rememberSaveable { mutableStateOf(false) }
 
     val tabs = remember {
         listOf(
@@ -297,6 +303,13 @@ private fun EchoTraceRootApp(
                             }
                         }
                     }
+                    IconButton(onClick = { showSettingsModal = true }) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = "Permissions & Settings",
+                            tint = EchoColors.TextSecondary
+                        )
+                    }
                 }
             )
         },
@@ -324,12 +337,35 @@ private fun EchoTraceRootApp(
                 AuthGateScreen(state = state, viewModel = viewModel)
             } else {
                 when (selectedTab) {
-                    0 -> BeaconGuardScreen(state, viewModel, locationPermission, onRequestPermissions, onOpenAppSettings, onOpenMaps)
+                    0 -> BeaconGuardScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        locationPermission = locationPermission,
+                        onRequestPermissions = onRequestPermissions,
+                        onOpenAppSettings = onOpenAppSettings,
+                        onOpenSettingsModal = { showSettingsModal = true },
+                        onOpenMaps = onOpenMaps
+                    )
                     1 -> OwnerRadarScreen(state, viewModel, onOpenMaps)
                     2 -> QrFinderScreen(state, viewModel, onOpenMaps)
-                    3 -> PrivacyTriageScreen(state, viewModel)
+                    3 -> PrivacyTriageScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        onOpenSettingsModal = { showSettingsModal = true }
+                    )
                 }
             }
         }
+    }
+
+    if (showSettingsModal) {
+        SettingsModal(
+            state = state,
+            locationPermission = locationPermission,
+            viewModel = viewModel,
+            onRequestPermissions = onRequestPermissions,
+            onOpenAppSettings = onOpenAppSettings,
+            onDismiss = { showSettingsModal = false }
+        )
     }
 }

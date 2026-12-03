@@ -159,7 +159,11 @@ class LocationTrackerService : Service() {
             return START_NOT_STICKY
         }
 
-        val coarseWarning = LocationPermissionHelper.buildDenialMessage(accessLevel, permanentlyDenied = false)
+        val coarseWarning = LocationPermissionHelper.buildDenialMessage(
+            accessLevel = accessLevel,
+            permanentlyDenied = false,
+            highAccuracyEnabled = prefs.highAccuracyLocation
+        )
         stateHolder.update {
             it.copy(
                 isRunning = true,
@@ -173,7 +177,7 @@ class LocationTrackerService : Service() {
             ensureCommandPollLoop()
         }
 
-        if (!locationUpdatesStarted) {
+        if (!locationUpdatesStarted || intent?.action == ACTION_RELOAD_LOCATION_SETTINGS) {
             requestLocationSchedule(highFreq = highFreqSosActive)
         }
 
@@ -181,6 +185,11 @@ class LocationTrackerService : Service() {
             ACTION_LAST_GASP_SOS -> triggerSingleFix(eventType = "last_gasp_sos")
             ACTION_REQUEST_CHECKIN -> triggerSingleFix(eventType = "manual_checkin")
             ACTION_FLUSH_OFFLINE_QUEUE -> serviceScope.launch { flushOfflineQueueIfAny() }
+            ACTION_RELOAD_LOCATION_SETTINGS -> {
+                if (coarseWarning == null) {
+                    stateHolder.update { it.copy(lastError = null) }
+                }
+            }
             else -> triggerSingleFix(eventType = "manual_checkin")
         }
 
@@ -207,7 +216,10 @@ class LocationTrackerService : Service() {
             highFreq = highFreq,
             intervalSeconds = consentManager.getIntervalSeconds()
         )
-        val req = LocationPermissionHelper.buildHighAccuracyLocationRequest(intervalMs)
+        val req = LocationPermissionHelper.buildLocationRequest(
+            intervalMs = intervalMs,
+            highAccuracy = prefs.highAccuracyLocation
+        )
 
         try {
             fused.requestLocationUpdates(req, locationCallback, Looper.getMainLooper())
@@ -243,7 +255,9 @@ class LocationTrackerService : Service() {
             return
         }
 
-        val currentReq = LocationPermissionHelper.buildCurrentLocationRequest()
+        val currentReq = LocationPermissionHelper.buildCurrentLocationRequest(
+            highAccuracy = prefs.highAccuracyLocation
+        )
         try {
             fused.getCurrentLocation(currentReq, null)
                 .addOnSuccessListener { loc ->
@@ -624,5 +638,6 @@ class LocationTrackerService : Service() {
         const val ACTION_STOP_ALARM = "com.echotrace.tracker.ACTION_STOP_ALARM"
         const val ACTION_STOP_SHARING = "com.echotrace.tracker.ACTION_STOP_SHARING"
         const val ACTION_FLUSH_OFFLINE_QUEUE = "com.echotrace.tracker.ACTION_FLUSH_OFFLINE_QUEUE"
+        const val ACTION_RELOAD_LOCATION_SETTINGS = "com.echotrace.tracker.ACTION_RELOAD_LOCATION_SETTINGS"
     }
 }

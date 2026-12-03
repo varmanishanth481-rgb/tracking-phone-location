@@ -7,6 +7,8 @@ import { stripJsComments } from '../scripts/build.mjs';
 import {
   GEO_ERROR_CODES,
   HIGH_ACCURACY_GEO_OPTIONS,
+  STANDARD_ACCURACY_MAX_AGE_MS,
+  buildGeolocationOptions,
   classifyGeolocationError,
   extractValidCoordinates,
   requestHighAccuracyPosition,
@@ -312,4 +314,52 @@ test('static-preview finder report keeps lat/lng as null when GPS permission is 
   assert.equal(report.lat, null);
   assert.equal(report.lng, null);
   assert.equal(report.address, null);
+});
+
+test('requestHighAccuracyPosition and startHighAccuracyWatch honor standard accuracy mode when toggled off', async () => {
+  const captured = [];
+  const mockNavigator = {
+    permissions: {
+      query: async () => makeMockPermissionStatus('granted')
+    },
+    geolocation: {
+      getCurrentPosition(onSuccess, _onError, options) {
+        captured.push(options);
+        onSuccess({ coords: { latitude: 17.44, longitude: 78.37, accuracy: 85 } });
+      },
+      watchPosition(_onSuccess, _onError, options) {
+        captured.push(options);
+        return 7;
+      },
+      clearWatch() {}
+    }
+  };
+
+  assert.deepEqual(buildGeolocationOptions({ highAccuracy: false }), {
+    enableHighAccuracy: false,
+    timeout: HIGH_ACCURACY_GEO_OPTIONS.timeout,
+    maximumAge: STANDARD_ACCURACY_MAX_AGE_MS
+  });
+
+  const posRes = await requestHighAccuracyPosition({
+    navigatorObj: mockNavigator,
+    windowObj: { isSecureContext: true },
+    enableHighAccuracy: false
+  });
+  assert.equal(posRes.ok, true);
+  assert.equal(captured[0].enableHighAccuracy, false);
+  assert.equal(captured[0].maximumAge, STANDARD_ACCURACY_MAX_AGE_MS);
+
+  const watchHandle = await startHighAccuracyWatch({
+    navigatorObj: mockNavigator,
+    windowObj: { isSecureContext: true },
+    enableHighAccuracy: false
+  });
+  assert.equal(watchHandle.active, true);
+  assert.equal(captured[1].enableHighAccuracy, false);
+  watchHandle.stop();
+
+  const stdTimeout = classifyGeolocationError({ code: GEO_ERROR_CODES.TIMEOUT }, { isSecureContext: true, highAccuracy: false });
+  assert.equal(stdTimeout.kind, 'timeout');
+  assert.equal(stdTimeout.title, 'Location Request Timed Out');
 });

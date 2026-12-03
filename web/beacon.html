@@ -15,7 +15,10 @@
         <div class="brand-sub">Transparent Foreground Location &amp; Low-Battery SOS</div>
       </div>
     </div>
-    <span id="beaconStatusPill" class="badge badge-awaiting_consent">INITIALIZING</span>
+    <div class="topbar-right">
+      <span id="beaconStatusPill" class="badge badge-awaiting_consent">INITIALIZING</span>
+      <button id="openSettingsBtn" class="btn btn-sm" type="button" aria-haspopup="dialog">Permissions &amp; Settings</button>
+    </div>
   </header>
 
   <main class="mobile-container">
@@ -64,7 +67,10 @@
             <strong>Active Foreground Recovery Sharing</strong>
             <div style="font-size: 0.78rem;">Keep this tab open when protecting an active device, or tap Stop anytime.</div>
           </div>
-          <span id="batteryBadge" class="badge badge-online">Battery: --</span>
+          <div class="row-wrap">
+            <span id="accuracyModeBadge" class="badge badge-online">HIGH-ACCURACY GPS</span>
+            <span id="batteryBadge" class="badge badge-online">Battery: --</span>
+          </div>
         </div>
 
         <div class="row-wrap">
@@ -84,7 +90,10 @@
             <strong id="beaconPermissionTitle">Location Permission Required</strong>
             <div id="beaconPermissionMessage" style="font-size: 0.8rem;"></div>
           </div>
-          <button id="retryLocationBtn" class="btn btn-sm btn-primary" type="button">Retry Location</button>
+          <div class="row-wrap">
+            <button id="retryLocationBtn" class="btn btn-sm btn-primary" type="button">Retry Location</button>
+            <button id="openPermissionSettingsBtn" class="btn btn-sm" type="button" data-open-settings="true">Manage Permissions</button>
+          </div>
         </div>
 
         <div id="remoteCommandBanner" class="alert-banner alert-info hidden">

@@ -3,6 +3,7 @@ import {
   isUsingStaticFallback,
   requestJsonOrStatic
 } from './api-client.js';
+import { loadAppSettings } from './app-settings.js';
 import {
   isSecureGeolocationContext,
   observeGeolocationPermissionChange,
@@ -10,6 +11,7 @@ import {
   shouldAcceptFixUpdate,
   startHighAccuracyWatch
 } from './geolocation.js';
+import { initSettingsModal } from './settings-modal.js';
 import { STATIC_STORAGE_KEY } from './static-preview.js';
 
 const params = new URLSearchParams(window.location.search);
@@ -27,6 +29,7 @@ let sosSentForLowBattery = false;
 let currentBatteryPct = null;
 let currentIsCharging = null;
 let overrideIntervalMs = null;
+let currentSettings = loadAppSettings();
 
 const el = (id) => document.getElementById(id);
 
@@ -68,6 +71,21 @@ function setStatusBadge(status) {
   const pill = el('beaconStatusPill');
   pill.className = `badge badge-${status || 'awaiting_consent'}`;
   pill.textContent = String(status || 'unknown').replaceAll('_', ' ').toUpperCase();
+}
+
+function updateAccuracyModeBadge(settings = loadAppSettings()) {
+  const badge = el('accuracyModeBadge');
+  if (!badge) return;
+  if (!settings.autoWatchLocation) {
+    badge.className = 'badge badge-awaiting_consent';
+    badge.textContent = 'MANUAL CHECK-IN';
+  } else if (settings.highAccuracyLocation) {
+    badge.className = 'badge badge-online';
+    badge.textContent = 'HIGH-ACCURACY GPS';
+  } else {
+    badge.className = 'badge badge-offline';
+    badge.textContent = 'STANDARD LOCATION';
+  }
 }
 
 async function apiFetch(url, options = {}) {
@@ -245,7 +263,10 @@ async function sendCoordinates(coords, eventType = 'heartbeat') {
 }
 
 async function transmitSingleFix(eventType = 'manual_checkin') {
-  const res = await requestHighAccuracyPosition();
+  const settings = loadAppSettings();
+  const res = await requestHighAccuracyPosition({
+    enableHighAccuracy: settings.highAccuracyLocation
+  });
   if (!res.ok) {
     if (res.error.denied) {
       showPermissionDenied(res.error);
@@ -279,6 +300,8 @@ async function startLocationWatch() {
   const generation = ++watchGeneration;
   stopLocationWatch();
   watchGeneration = generation;
+  currentSettings = loadAppSettings();
+  updateAccuracyModeBadge(currentSettings);
   connectBeaconWebSocket();
 
   commandPollTimer = setInterval(async () => {
@@ -290,6 +313,14 @@ async function startLocationWatch() {
       // Ignore transient poll errors.
     }
   }, 15_000);
+
+  if (!currentSettings.autoWatchLocation) {
+    if (!lastPingAtMs) {
+      el('lastBeaconCoords').textContent = 'Auto-watch paused in Settings';
+      el('lastBeaconTime').textContent = 'Tap "Send GPS Check-In Now" or enable Auto-Start Watch in Settings.';
+    }
+    return;
+  }
 
   const initialRes = await transmitSingleFix('manual_checkin');
   if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
@@ -311,6 +342,7 @@ async function startLocationWatch() {
   }
 
   const handle = await startHighAccuracyWatch({
+    enableHighAccuracy: currentSettings.highAccuracyLocation,
     onPosition: async (_pos, coords) => {
       if (generation !== watchGeneration || !deviceInfo?.consent?.accepted) return;
       const minIntervalMs = overrideIntervalMs || Math.max((deviceInfo?.consent?.intervalSeconds || 300) * 1000, 30_000);
@@ -477,4 +509,28 @@ window.addEventListener('storage', async (evt) => {
   }
 });
 
+function handleSettingsUpdate(nextSettings) {
+  const changedWatchMode =
+    nextSettings.highAccuracyLocation !== currentSettings.highAccuracyLocation ||
+    nextSettings.autoWatchLocation !== currentSettings.autoWatchLocation;
+  currentSettings = nextSettings;
+  updateAccuracyModeBadge(nextSettings);
+  if (changedWatchMode && deviceInfo?.consent?.accepted) {
+    clearError();
+    clearPermissionDenied();
+    startLocationWatch();
+  }
+}
+
+initSettingsModal({
+  onSettingsChange: handleSettingsUpdate,
+  onStorageReset: (summary) => {
+    handleSettingsUpdate(summary.settings);
+    if (summary.clearedVaultData && isUsingStaticFallback()) {
+      connectDevice();
+    }
+  }
+});
+
+updateAccuracyModeBadge(currentSettings);
 connectDevice();

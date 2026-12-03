@@ -1,5 +1,7 @@
 import { readRouteToken, requestJsonOrStatic } from './api-client.js';
+import { loadAppSettings } from './app-settings.js';
 import { requestHighAccuracyPosition } from './geolocation.js';
+import { initSettingsModal } from './settings-modal.js';
 
 const finderCode = readRouteToken('code', 'found');
 let attachedCoords = null;
@@ -35,22 +37,27 @@ async function loadFinderCard() {
 el('attachGpsBtn').addEventListener('click', async () => {
   const btn = el('attachGpsBtn');
   const statusEl = el('finderGpsStatus');
+  const { highAccuracyLocation } = loadAppSettings();
   clearError();
   btn.disabled = true;
-  statusEl.textContent = 'Acquiring high-accuracy GPS pin...';
+  statusEl.textContent = highAccuracyLocation
+    ? 'Acquiring high-accuracy GPS pin...'
+    : 'Acquiring standard location pin...';
 
   try {
-    const res = await requestHighAccuracyPosition();
+    const res = await requestHighAccuracyPosition({
+      enableHighAccuracy: highAccuracyLocation
+    });
     if (!res.ok) {
       attachedCoords = null;
       if (res.error.denied) {
         statusEl.textContent =
           res.error.kind === 'insecure_context'
             ? 'HTTPS required for GPS — you can still submit a pickup note below.'
-            : 'Location permission denied — you can still submit a pickup note below, or allow Location and retry.';
+            : 'Location permission denied — you can still submit a pickup note below, or open Location Settings to troubleshoot.';
         btn.textContent = res.error.retryable ? 'Retry GPS Pin (Optional)' : 'Attach My Current GPS Pin (Optional)';
       } else {
-        statusEl.textContent = `Could not get high-accuracy GPS (${res.error.message})`;
+        statusEl.textContent = `Could not get location (${res.error.message})`;
         btn.textContent = 'Retry GPS Pin (Optional)';
       }
       return;
@@ -100,4 +107,5 @@ el('finderForm').addEventListener('submit', async (e) => {
   }
 });
 
+initSettingsModal();
 loadFinderCard();

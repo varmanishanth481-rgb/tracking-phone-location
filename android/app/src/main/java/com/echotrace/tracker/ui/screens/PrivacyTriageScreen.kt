@@ -40,7 +40,8 @@ import com.echotrace.tracker.ui.theme.StatusPill
 @Composable
 fun PrivacyTriageScreen(
     state: EchoTraceUiState,
-    viewModel: EchoTraceViewModel
+    viewModel: EchoTraceViewModel,
+    onOpenSettingsModal: () -> Unit = {}
 ) {
     val scroll = rememberScrollState()
     val device = state.selectedDevice
@@ -75,9 +76,14 @@ fun PrivacyTriageScreen(
                     color = EchoColors.TextSecondary
                 )
             }
-            if (state.authMode != "loopback") {
-                OutlinedButton(onClick = { viewModel.logoutOwnerAccount() }) {
-                    Text("Sign Out", color = EchoColors.Amber)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onOpenSettingsModal) {
+                    Text("Permissions & Storage Settings", color = EchoColors.Sky)
+                }
+                if (state.authMode != "loopback") {
+                    OutlinedButton(onClick = { viewModel.logoutOwnerAccount() }) {
+                        Text("Sign Out", color = EchoColors.Amber)
+                    }
                 }
             }
         }

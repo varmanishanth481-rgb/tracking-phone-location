@@ -10,8 +10,10 @@ import {
   setRemoteSessionToken
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
+import { loadAppSettings } from './app-settings.js';
 import { generateQrSvgString } from './qr.js';
 import { safeLocalStorage } from './safe-storage.js';
+import { initSettingsModal } from './settings-modal.js';
 import { STATIC_STORAGE_KEY, createStaticBackend } from './static-preview.js';
 
 const el = (id) => document.getElementById(id);
@@ -1760,17 +1762,24 @@ function connectEventStream() {
     const { device } = JSON.parse(evt.data);
     upsertDevice(device);
     renderAll();
-    showToast(`Good Samaritan drop-off alert for ${device.name}!`);
+    const msg = `Good Samaritan drop-off alert for ${device.name}!`;
+    showToast(msg);
+    maybeNotifyBrowser('EchoTrace Finder Alert', msg);
   });
   source.addEventListener('anomaly_alert', (evt) => {
     const { alerts } = JSON.parse(evt.data);
-    if (alerts?.[0]) showToast(alerts[0].summary);
+    if (alerts?.[0]) {
+      showToast(alerts[0].summary);
+      maybeNotifyBrowser('EchoTrace Anomaly Alert', alerts[0].summary);
+    }
   });
   source.addEventListener('offline_alert', (evt) => {
     const { device } = JSON.parse(evt.data);
     upsertDevice(device);
     renderAll();
-    showToast(`Watchdog: ${device.name} went offline — dead-reckoning zone activated.`);
+    const msg = `Watchdog: ${device.name} went offline — dead-reckoning zone activated.`;
+    showToast(msg);
+    maybeNotifyBrowser('EchoTrace Offline Alert', msg);
   });
   source.addEventListener('device_deleted', (evt) => {
     const { deviceId } = JSON.parse(evt.data);
@@ -2032,6 +2041,46 @@ async function init() {
 window.addEventListener('resize', () => {
   if (!isLeafletMode()) {
     renderRadarMap(getSelectedDevice());
+  }
+});
+
+function maybeNotifyBrowser(title, body) {
+  try {
+    if (!loadAppSettings().desktopNotifications) return;
+    if (typeof Notification === 'function' && Notification.permission === 'granted') {
+      new Notification(title, { body });
+    }
+  } catch {
+    // Ignore browser notification restrictions.
+  }
+}
+
+initSettingsModal({
+  onToast: (msg) => showToast(msg),
+  onStorageReset: async (summary) => {
+    renderChecklist();
+    if (summary.clearedVaultData && staticBackend) {
+      try {
+        const devRes = await staticBackend.request('/api/owner/devices');
+        devices = devRes.devices || [];
+        selectedDeviceId = devices[0]?.id || null;
+        firestoreOverridePoint = null;
+        renderAll();
+        refreshEngineMetrics();
+      } catch {
+        // Ignore refresh error.
+      }
+      return;
+    }
+    if (summary.hadApiOverride && !staticBackend) {
+      setRemoteSessionToken('');
+      showToast('Backend API override cleared. Reloading default server connection...');
+      setTimeout(() => {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('api');
+        window.location.href = nextUrl.toString();
+      }, 650);
+    }
   }
 });
 

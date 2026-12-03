@@ -15,7 +15,10 @@
         <div class="brand-sub">Privacy-Isolated Good Samaritan Handoff</div>
       </div>
     </div>
-    <span class="badge badge-emerald">PRIVACY PROTECTED</span>
+    <div class="topbar-right">
+      <span class="badge badge-emerald">PRIVACY PROTECTED</span>
+      <button id="openSettingsBtn" class="btn btn-sm" type="button" aria-haspopup="dialog">Settings</button>
+    </div>
   </header>
 
   <main class="mobile-container">
@@ -48,6 +51,7 @@
         <div class="stack-sm">
           <div class="row-wrap">
             <button id="attachGpsBtn" class="btn btn-sm" type="button">Attach My Current GPS Pin (Optional)</button>
+            <button id="finderLocationSettingsBtn" class="btn btn-sm" type="button" data-open-settings="true">Location Settings</button>
             <span id="finderGpsStatus" style="font-size: 0.78rem; color: var(--text-secondary);">No GPS attached</span>
           </div>
         </div>

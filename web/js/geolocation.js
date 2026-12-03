@@ -4,6 +4,29 @@ export const HIGH_ACCURACY_GEO_OPTIONS = Object.freeze({
   maximumAge: 0
 });
 
+export const STANDARD_ACCURACY_MAX_AGE_MS = 30_000;
+
+export function buildGeolocationOptions({
+  highAccuracy = true,
+  timeoutMs = HIGH_ACCURACY_GEO_OPTIONS.timeout,
+  maximumAgeMs
+} = {}) {
+  const useHighAccuracy = Boolean(highAccuracy);
+  const defaultMaxAge = useHighAccuracy ? HIGH_ACCURACY_GEO_OPTIONS.maximumAge : STANDARD_ACCURACY_MAX_AGE_MS;
+  const resolvedMaxAge = Number.isFinite(Number(maximumAgeMs))
+    ? Math.max(0, Number(maximumAgeMs))
+    : defaultMaxAge;
+  const resolvedTimeout = Number.isFinite(Number(timeoutMs))
+    ? Math.max(1000, Number(timeoutMs))
+    : HIGH_ACCURACY_GEO_OPTIONS.timeout;
+
+  return {
+    enableHighAccuracy: useHighAccuracy,
+    timeout: resolvedTimeout,
+    maximumAge: resolvedMaxAge
+  };
+}
+
 export const GEO_ERROR_CODES = Object.freeze({
   PERMISSION_DENIED: 1,
   POSITION_UNAVAILABLE: 2,
@@ -48,7 +71,7 @@ export async function queryGeolocationPermission(
   }
 }
 
-export function classifyGeolocationError(geoErr, { isSecureContext = true } = {}) {
+export function classifyGeolocationError(geoErr, { isSecureContext = true, highAccuracy = true } = {}) {
   const code = Number(geoErr?.code);
   const rawMessage = String(geoErr?.message || '').trim();
 
@@ -60,7 +83,7 @@ export function classifyGeolocationError(geoErr, { isSecureContext = true } = {}
       retryable: false,
       title: 'HTTPS Required for Location Access',
       message:
-        'Browser geolocation requires HTTPS (or localhost). Open this page over HTTPS to share high-accuracy GPS.'
+        'Browser geolocation requires HTTPS (or localhost). Open this page over HTTPS to share GPS coordinates.'
     };
   }
 
@@ -93,9 +116,10 @@ export function classifyGeolocationError(geoErr, { isSecureContext = true } = {}
       kind: 'timeout',
       denied: false,
       retryable: true,
-      title: 'High-Accuracy GPS Timed Out',
-      message:
-        'Timed out waiting for a high-accuracy GPS lock. Move near a window or outdoors and try again.'
+      title: highAccuracy ? 'High-Accuracy GPS Timed Out' : 'Location Request Timed Out',
+      message: highAccuracy
+        ? 'Timed out waiting for a high-accuracy GPS lock. Move near a window or outdoors, or turn off High-Accuracy Location in Settings.'
+        : 'Timed out waiting for a location fix. Check device Location Services and try again.'
     };
   }
 
@@ -164,14 +188,20 @@ export function shouldAcceptFixUpdate({
 export async function requestHighAccuracyPosition({
   navigatorObj = typeof navigator !== 'undefined' ? navigator : undefined,
   windowObj = typeof window !== 'undefined' ? window : undefined,
+  enableHighAccuracy = true,
   timeoutMs = HIGH_ACCURACY_GEO_OPTIONS.timeout,
-  maximumAgeMs = HIGH_ACCURACY_GEO_OPTIONS.maximumAge
+  maximumAgeMs
 } = {}) {
+  const geoOptions = buildGeolocationOptions({
+    highAccuracy: enableHighAccuracy,
+    timeoutMs,
+    maximumAgeMs
+  });
   const secure = isSecureGeolocationContext(windowObj);
   if (!secure) {
     return {
       ok: false,
-      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false }),
+      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false, highAccuracy: geoOptions.enableHighAccuracy }),
       permissionStatus: null
     };
   }
@@ -195,16 +225,10 @@ export async function requestHighAccuracyPosition({
   if (state === 'denied') {
     return {
       ok: false,
-      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true }),
+      error: classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy }),
       permissionStatus
     };
   }
-
-  const geoOptions = {
-    enableHighAccuracy: true,
-    timeout: timeoutMs,
-    maximumAge: maximumAgeMs
-  };
 
   return new Promise((resolve) => {
     try {
@@ -231,7 +255,7 @@ export async function requestHighAccuracyPosition({
         (geoErr) => {
           resolve({
             ok: false,
-            error: classifyGeolocationError(geoErr, { isSecureContext: true }),
+            error: classifyGeolocationError(geoErr, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy }),
             permissionStatus
           });
         },
@@ -240,7 +264,7 @@ export async function requestHighAccuracyPosition({
     } catch (err) {
       resolve({
         ok: false,
-        error: classifyGeolocationError(err, { isSecureContext: true }),
+        error: classifyGeolocationError(err, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy }),
         permissionStatus
       });
     }
@@ -273,9 +297,15 @@ export async function startHighAccuracyWatch({
   onPosition,
   onError,
   onPermissionChange,
+  enableHighAccuracy = true,
   timeoutMs = HIGH_ACCURACY_GEO_OPTIONS.timeout,
-  maximumAgeMs = HIGH_ACCURACY_GEO_OPTIONS.maximumAge
+  maximumAgeMs
 } = {}) {
+  const geoOptions = buildGeolocationOptions({
+    highAccuracy: enableHighAccuracy,
+    timeoutMs,
+    maximumAgeMs
+  });
   let watchId = null;
   let stopped = false;
   let permissionStatus = null;
@@ -295,7 +325,7 @@ export async function startHighAccuracyWatch({
 
   const secure = isSecureGeolocationContext(windowObj);
   if (!secure) {
-    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false }));
+    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: false, highAccuracy: geoOptions.enableHighAccuracy }));
     return { active: false, permissionStatus: null, stop };
   }
 
@@ -333,15 +363,9 @@ export async function startHighAccuracyWatch({
   }
 
   if (permResult.state === 'denied') {
-    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true }));
+    onError?.(classifyGeolocationError({ code: GEO_ERROR_CODES.PERMISSION_DENIED }, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy }));
     return { active: false, permissionStatus, stop };
   }
-
-  const geoOptions = {
-    enableHighAccuracy: true,
-    timeout: timeoutMs,
-    maximumAge: maximumAgeMs
-  };
 
   let failedWithDenial = false;
   try {
@@ -354,7 +378,7 @@ export async function startHighAccuracyWatch({
       },
       (geoErr) => {
         if (stopped) return;
-        const classified = classifyGeolocationError(geoErr, { isSecureContext: true });
+        const classified = classifyGeolocationError(geoErr, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy });
         if (classified.denied) {
           failedWithDenial = true;
           if (watchId !== null) {
@@ -375,7 +399,7 @@ export async function startHighAccuracyWatch({
       watchId = rawId ?? null;
     }
   } catch (err) {
-    onError?.(classifyGeolocationError(err, { isSecureContext: true }));
+    onError?.(classifyGeolocationError(err, { isSecureContext: true, highAccuracy: geoOptions.enableHighAccuracy }));
     return { active: false, permissionStatus, stop };
   }
 

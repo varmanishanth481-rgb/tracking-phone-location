@@ -111,6 +111,10 @@ class EchoTracePreferences @Inject constructor(
         get() = prefs.getBoolean(KEY_AUTO_BOOT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOT, value).apply()
 
+    var highAccuracyLocation: Boolean
+        get() = prefs.getBoolean(KEY_HIGH_ACCURACY_LOCATION, true)
+        set(value) = prefs.edit().putBoolean(KEY_HIGH_ACCURACY_LOCATION, value).apply()
+
     var firebaseProjectId: String
         get() = prefs.getString(KEY_FS_PROJECT_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_FS_PROJECT_ID, value.trim()).apply()
@@ -178,6 +182,40 @@ class EchoTracePreferences @Inject constructor(
         syncLegacyWebhookPrefs()
     }
 
+    fun resetStoragePreferences(clearPairingAndSession: Boolean = false) {
+        val editor = prefs.edit()
+            .remove(KEY_SERVER_URL)
+            .remove(KEY_OWNER_KEY)
+            .remove(KEY_RETURN_NOTE)
+            .remove(KEY_CHECKLIST)
+            .remove(KEY_FS_PROJECT_ID)
+            .remove(KEY_FS_UID)
+            .remove(KEY_FS_API_KEY)
+            .remove(KEY_FS_ID_TOKEN)
+            .putBoolean(KEY_AUTO_BOOT, true)
+            .putBoolean(KEY_HIGH_ACCURACY_LOCATION, true)
+
+        if (clearPairingAndSession) {
+            editor
+                .remove(KEY_DEVICE_ID)
+                .remove(KEY_BEACON_TOKEN)
+                .remove(KEY_DEVICE_NAME)
+                .remove(KEY_FINDER_CODE)
+                .remove(KEY_SESSION_TOKEN)
+                .remove(KEY_AUTH_USER_ID)
+                .remove(KEY_AUTH_USERNAME)
+                .remove(KEY_AUTH_EMAIL)
+                .remove(KEY_AUTH_DISPLAY_NAME)
+        }
+        editor.apply()
+
+        if (clearPairingAndSession) {
+            webhookPrefs.edit().clear().apply()
+        } else {
+            syncLegacyWebhookPrefs()
+        }
+    }
+
     private fun syncLegacyWebhookPrefs() {
         val pingUrl = buildBeaconPingUrl()
         webhookPrefs.edit()
@@ -204,6 +242,7 @@ class EchoTracePreferences @Inject constructor(
         private const val KEY_AUTH_EMAIL = "auth_email"
         private const val KEY_AUTH_DISPLAY_NAME = "auth_display_name"
         private const val KEY_AUTO_BOOT = "auto_start_boot"
+        private const val KEY_HIGH_ACCURACY_LOCATION = "high_accuracy_location"
         private const val KEY_CHECKLIST = "android_readiness_checklist"
         private const val KEY_FS_PROJECT_ID = "fs_project_id"
         private const val KEY_FS_UID = "fs_uid"

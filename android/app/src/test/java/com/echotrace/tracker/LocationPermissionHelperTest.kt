@@ -108,4 +108,35 @@ class LocationPermissionHelperTest {
         assertEquals(0L, currentReq.maxUpdateAgeMillis)
         assertEquals(Granularity.GRANULARITY_PERMISSION_LEVEL, currentReq.granularity)
     }
+
+    @Test
+    fun buildsBalancedLocationRequestsWhenHighAccuracyDisabled() {
+        val interval = LocationPermissionHelper.computeLocationIntervalMs(
+            highFreq = false,
+            intervalSeconds = 300
+        )
+        val balancedReq = LocationPermissionHelper.buildLocationRequest(interval, highAccuracy = false)
+        assertEquals(Priority.PRIORITY_BALANCED_POWER_ACCURACY, balancedReq.priority)
+        assertFalse(balancedReq.isWaitForAccurateLocation)
+        assertEquals(300_000L, balancedReq.intervalMillis)
+
+        val balancedCurrentReq = LocationPermissionHelper.buildCurrentLocationRequest(highAccuracy = false)
+        assertEquals(Priority.PRIORITY_BALANCED_POWER_ACCURACY, balancedCurrentReq.priority)
+        assertEquals(LocationPermissionHelper.BALANCED_FIX_MAX_AGE_MS, balancedCurrentReq.maxUpdateAgeMillis)
+
+        assertNull(
+            LocationPermissionHelper.buildDenialMessage(
+                accessLevel = LocationAccessLevel.COARSE_ONLY,
+                permanentlyDenied = false,
+                highAccuracyEnabled = false
+            )
+        )
+        assertNotNull(
+            LocationPermissionHelper.buildDenialMessage(
+                accessLevel = LocationAccessLevel.DENIED,
+                permanentlyDenied = false,
+                highAccuracyEnabled = false
+            )
+        )
+    }
 }
