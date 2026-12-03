@@ -236,8 +236,18 @@ data class OwnerUser(
     val tenantId: String? = null,
     val tenantName: String? = null,
     val vaultId: String? = null,
+    val authProvider: String = "local",
+    val avatarUrl: String? = null,
     val mfaEnabled: Boolean = false,
+    val mfaOptedOut: Boolean = false,
     val createdAt: String? = null
+)
+
+data class AuthProvidersInfo(
+    val local: Boolean = true,
+    val googleEnabled: Boolean = false,
+    val googleClientId: String? = null,
+    val firebaseProjectId: String? = null
 )
 
 data class MfaSetupInfo(
@@ -252,7 +262,9 @@ data class AuthMeResponse(
     val requireAuth: Boolean,
     val requireMfa: Boolean = true,
     val mfaVerified: Boolean = false,
+    val mfaOptedOut: Boolean = false,
     val hasRegisteredUsers: Boolean,
+    val authProviders: AuthProvidersInfo = AuthProvidersInfo(),
     val user: OwnerUser?
 )
 
@@ -260,6 +272,8 @@ data class AuthSessionResponse(
     val user: OwnerUser,
     val sessionToken: String = "",
     val mfaRequired: Boolean = false,
+    val mfaEnrollmentRequired: Boolean = false,
+    val mfaSkipped: Boolean = false,
     val mfaToken: String? = null,
     val mfaSetup: MfaSetupInfo? = null
 )

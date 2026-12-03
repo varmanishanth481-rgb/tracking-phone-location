@@ -301,7 +301,7 @@ function escapeAttr(value) {
     .replaceAll('>', '&gt;');
 }
 
-function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId, apiBase }) {
+function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId, apiBase, googleClientId, firebaseConfig }) {
   let compiled = html
     .replace(/href="\/css\/styles\.css"/g, `href="${assetPrefix}css/${cssOutName}"`)
     .replace(/src="\/js\/([^"]+)"/g, (_match, file) => {
@@ -313,11 +313,20 @@ function rewriteHtmlPage(html, { assetPrefix, cssOutName, jsMapping, buildId, ap
   if (apiBase && !compiled.includes('name="echotrace-api-base"')) {
     extraMeta.push(`  <meta name="echotrace-api-base" content="${escapeAttr(apiBase)}" />`);
   }
+  if (googleClientId && !compiled.includes('name="echotrace-google-client-id"')) {
+    extraMeta.push(`  <meta name="echotrace-google-client-id" content="${escapeAttr(googleClientId)}" />`);
+  }
+  if (firebaseConfig && !compiled.includes('name="echotrace-firebase-config"')) {
+    extraMeta.push(`  <meta name="echotrace-firebase-config" content="${escapeAttr(JSON.stringify(firebaseConfig))}" />`);
+  }
 
   if (!compiled.includes('name="echotrace-build"')) {
     compiled = compiled.replace('<head>', `<head>\n${extraMeta.join('\n')}`);
-  } else if (apiBase && !compiled.includes('name="echotrace-api-base"')) {
-    compiled = compiled.replace('<head>', `<head>\n${extraMeta[1]}`);
+  } else {
+    const injectOnly = extraMeta.slice(1);
+    if (injectOnly.length > 0) {
+      compiled = compiled.replace('<head>', `<head>\n${injectOnly.join('\n')}`);
+    }
   }
   return compiled;
 }
@@ -330,6 +339,8 @@ export async function buildFrontend({
   outDir = path.join(PROJECT_ROOT, 'dist'),
   basePath = '',
   apiBase = '',
+  googleClientId = '',
+  firebaseConfig = null,
   minify = true,
   version = ''
 } = {}) {
@@ -337,6 +348,15 @@ export async function buildFrontend({
   const resolvedOut = path.resolve(outDir);
   const cleanBasePath = normalizeBasePath(basePath);
   const cleanApiBase = normalizeApiBase(apiBase);
+  const cleanGoogleClientId = String(googleClientId || '').trim();
+  const cleanFirebaseConfig =
+    firebaseConfig && typeof firebaseConfig === 'object' && firebaseConfig.projectId
+      ? {
+          projectId: String(firebaseConfig.projectId).trim(),
+          apiKey: String(firebaseConfig.apiKey || '').trim() || undefined,
+          authDomain: String(firebaseConfig.authDomain || `${String(firebaseConfig.projectId).trim()}.firebaseapp.com`).trim()
+        }
+      : null;
 
   let pkgVersion = version;
   if (!pkgVersion) {
@@ -421,7 +441,9 @@ export async function buildFrontend({
       cssOutName,
       jsMapping,
       buildId,
-      apiBase: cleanApiBase
+      apiBase: cleanApiBase,
+      googleClientId: cleanGoogleClientId,
+      firebaseConfig: cleanFirebaseConfig
     });
     await fs.writeFile(path.join(resolvedOut, page), rootHtml, 'utf8');
     emittedPages.push(page);
@@ -434,7 +456,9 @@ export async function buildFrontend({
         cssOutName,
         jsMapping,
         buildId,
-        apiBase: cleanApiBase
+        apiBase: cleanApiBase,
+        googleClientId: cleanGoogleClientId,
+        firebaseConfig: cleanFirebaseConfig
       });
       await fs.writeFile(path.join(resolvedOut, routeDir, 'index.html'), nestedHtml, 'utf8');
       emittedPages.push(`${routeDir}/index.html`);
@@ -458,6 +482,8 @@ export async function buildFrontend({
     outDir: path.relative(PROJECT_ROOT, resolvedOut) || 'dist',
     basePath: cleanBasePath || '/',
     apiBase: cleanApiBase || null,
+    googleClientId: cleanGoogleClientId || null,
+    firebaseProjectId: cleanFirebaseConfig?.projectId || null,
     mode: cleanApiBase ? 'remote-api' : 'static-preview-capable',
     css: `css/${cssOutName}`,
     js: Object.fromEntries(Array.from(jsMapping.entries()).map(([src, out]) => [src, `js/${out}`])),
@@ -474,6 +500,9 @@ export async function buildFrontend({
 }
 
 function parseCliArgs(argv) {
+  const fbProject = process.env.ECHOTRACE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '';
+  const fbApiKey = process.env.ECHOTRACE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '';
+  const fbAuthDomain = process.env.ECHOTRACE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '';
   const opts = {
     srcDir: path.join(PROJECT_ROOT, 'web'),
     outDir: process.env.BUILD_OUT_DIR
@@ -481,6 +510,8 @@ function parseCliArgs(argv) {
       : path.join(PROJECT_ROOT, 'dist'),
     basePath: process.env.BASE_PATH || '',
     apiBase: process.env.API_BASE_URL || '',
+    googleClientId: process.env.ECHOTRACE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || '',
+    firebaseConfig: fbProject ? { projectId: fbProject, apiKey: fbApiKey, authDomain: fbAuthDomain } : null,
     minify: true
   };
 
@@ -494,6 +525,8 @@ function parseCliArgs(argv) {
       opts.basePath = argv[++i];
     } else if (arg === '--api-base' && argv[i + 1] !== undefined) {
       opts.apiBase = argv[++i];
+    } else if (arg === '--google-client-id' && argv[i + 1] !== undefined) {
+      opts.googleClientId = argv[++i];
     } else if (arg === '--no-minify') {
       opts.minify = false;
     }

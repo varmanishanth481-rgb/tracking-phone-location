@@ -5,10 +5,13 @@ import {
   getApiBase,
   getAppBasePath,
   getDefaultQrBaseUrl,
+  getFirebaseAuthConfig,
+  getGoogleClientId,
   getRemoteSessionToken,
   isNonJsonStaticResponse,
   isStaticHostingMode,
   setApiBase,
+  setGoogleClientId,
   setRemoteSessionToken
 } from './api-client.js';
 import { buildFirestoreDocumentUrl, fetchLastLocationFromFirestore } from './firestore-adapter.js';
@@ -32,9 +35,20 @@ let authState = {
   requireMfa: true,
   mfaVerified: false,
   hasRegisteredUsers: false,
+  authProviders: {
+    local: true,
+    googleEnabled: false,
+    googleClientId: null,
+    firebaseProjectId: null,
+    firebaseApiKey: null,
+    firebaseAuthDomain: null
+  },
   user: null,
   tenants: []
 };
+let currentAuthTab = 'login';
+let googleScriptPromise = null;
+let googleInitializedClientId = '';
 let pendingMfaChallenge = null;
 let personalVaultState = null;
 let activeTenantMembers = [];
@@ -1319,6 +1333,11 @@ function renderVaultAndWorkspacesTab() {
   const membersList = el('tenantMembersList');
   if (!badge || !metaEl) return;
 
+  const mfaBtn = el('rotateMfaSecretBtn');
+  if (mfaBtn) {
+    mfaBtn.textContent = authState.user?.mfaEnabled ? 'Rotate TOTP MFA' : 'Enable TOTP MFA';
+  }
+
   if (personalVaultState) {
     badge.className = 'badge badge-emerald';
     badge.textContent = `UNLOCKED • v${personalVaultState.keyVersion}`;
@@ -1376,8 +1395,8 @@ function renderVaultAndWorkspacesTab() {
     }
   } else {
     badge.className = 'badge badge-demo';
-    badge.textContent = authState.mode === 'static' ? 'PREVIEW' : 'MFA REQUIRED';
-    metaEl.textContent = authState.mode === 'loopback' || authState.mode === 'static'
+    badge.textContent = staticBackend ? 'PREVIEW' : 'MFA REQUIRED';
+    metaEl.textContent = authState.mode === 'loopback' || staticBackend
       ? 'Individual personal data vaults require standard sign-up and MFA verification on a live backend.'
       : 'Loading individual vault...';
     entriesList?.replaceChildren();
@@ -1461,7 +1480,7 @@ function renderVaultAndWorkspacesTab() {
 }
 
 async function loadPersonalVaultAndWorkspaces() {
-  if (!authState.authenticated || !authState.user || authState.mode === 'loopback' || authState.mode === 'static') {
+  if (!authState.authenticated || !authState.user || authState.mode === 'loopback' || staticBackend) {
     renderVaultAndWorkspacesTab();
     return;
   }
@@ -2038,8 +2057,228 @@ function closeEventStream() {
   }
 }
 
+function getActiveGoogleClientId() {
+  return String(authState.authProviders?.googleClientId || getGoogleClientId() || '').trim();
+}
+
+function getActiveFirebaseAuthConfig() {
+  if (authState.authProviders?.firebaseProjectId && authState.authProviders?.firebaseApiKey) {
+    return {
+      projectId: authState.authProviders.firebaseProjectId,
+      apiKey: authState.authProviders.firebaseApiKey,
+      authDomain: authState.authProviders.firebaseAuthDomain || `${authState.authProviders.firebaseProjectId}.firebaseapp.com`
+    };
+  }
+  return getFirebaseAuthConfig();
+}
+
+function loadGoogleIdentityScript() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.reject(new Error('Browser environment required.'));
+  }
+  if (window.google?.accounts?.id) {
+    return Promise.resolve(window.google.accounts.id);
+  }
+  if (!googleScriptPromise) {
+    googleScriptPromise = new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[data-echotrace-gis="true"]');
+      if (existing) {
+        existing.addEventListener('load', () => {
+          if (window.google?.accounts?.id) resolve(window.google.accounts.id);
+          else reject(new Error('Google Identity Services unavailable.'));
+        }, { once: true });
+        existing.addEventListener('error', () => reject(new Error('Failed to load Google Sign-In script.')), { once: true });
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.dataset.echotraceGis = 'true';
+      script.onload = () => {
+        if (window.google?.accounts?.id) {
+          resolve(window.google.accounts.id);
+        } else {
+          googleScriptPromise = null;
+          reject(new Error('Google Identity Services did not initialize.'));
+        }
+      };
+      script.onerror = () => {
+        googleScriptPromise = null;
+        reject(new Error('Could not reach accounts.google.com. Check your connection or ad blocker.'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return googleScriptPromise;
+}
+
+async function completeAuthenticatedSession(res, toastMessage) {
+  if (res.sessionToken && getApiBase()) {
+    setRemoteSessionToken(res.sessionToken);
+  }
+  pendingMfaChallenge = null;
+  authState = {
+    ...authState,
+    authenticated: true,
+    mfaVerified: Boolean(res.mfaVerified ?? authState.mfaVerified),
+    mode: staticBackend ? 'static-account' : 'cookie-session',
+    hasRegisteredUsers: true,
+    user: res.user,
+    tenants: res.tenants || []
+  };
+  showDashboardShell();
+  await loadOwnerWorkspace();
+  if (toastMessage) {
+    showToast(toastMessage);
+  }
+}
+
+async function submitGoogleAuthPayload(payload) {
+  clearAuthError();
+  const btn = el('authGoogleBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const wantsMfaAtSignup =
+      !staticBackend &&
+      authState.requireMfa &&
+      currentAuthTab === 'register' &&
+      Boolean(el('authRegEnableMfaCheckbox')?.checked);
+    const res = await apiFetch('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        ...(wantsMfaAtSignup ? { enableMfa: true } : { skipMfa: true })
+      })
+    });
+    if (res.mfaRequired && res.mfaToken) {
+      el('authGoogleSetupBox')?.classList.add('hidden');
+      showMfaChallengePanel({
+        mfaToken: res.mfaToken,
+        mfaSetup: res.mfaSetup || null,
+        mfaEnrollmentRequired: Boolean(res.mfaEnrollmentRequired),
+        headline: res.mfaSetup
+          ? `Google account connected for ${res.user?.email || res.user?.username}. Complete TOTP MFA enrollment below or skip for now.`
+          : `Enter the 6-digit TOTP code from your authenticator app (or backup code) for ${res.user?.email || res.user?.username}.`
+      });
+      return;
+    }
+    el('authGoogleSetupBox')?.classList.add('hidden');
+    el('authGooglePreviewForm')?.reset();
+    const label = res.user?.displayName || res.user?.email || res.user?.username || 'Google User';
+    await completeAuthenticatedSession(res, `Signed in with Google as ${label}.`);
+  } catch (err) {
+    showAuthError(err.message || 'Google sign-in failed.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function signInWithFirebaseGooglePopup(fbCfg) {
+  const [{ initializeApp, getApps }, { getAuth, GoogleAuthProvider, signInWithPopup }] = await Promise.all([
+    import('https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js'),
+    import('https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js')
+  ]);
+  const existing = getApps().find((a) => a.name === 'echotrace-web-auth');
+  const app = existing || initializeApp(fbCfg, 'echotrace-web-auth');
+  const fbAuth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+  const cred = await signInWithPopup(fbAuth, provider);
+  const idToken = await cred.user.getIdToken();
+  await submitGoogleAuthPayload({ idToken });
+}
+
+function updateGoogleSetupDrawerVisibility({ open = null } = {}) {
+  const box = el('authGoogleSetupBox');
+  if (!box) return;
+  if (open === true) box.classList.remove('hidden');
+  else if (open === false) box.classList.add('hidden');
+
+  const isStatic = Boolean(staticBackend);
+  const hintEl = el('authGoogleSetupHint');
+  const previewForm = el('authGooglePreviewForm');
+  const clientInput = el('authGoogleClientIdInput');
+  if (clientInput && !clientInput.value) {
+    clientInput.value = getActiveGoogleClientId();
+  }
+  if (hintEl) {
+    hintEl.textContent = isStatic
+      ? 'Enter your Google OAuth Web Client ID to use live Google Sign-In on GitHub Pages, or sign in instantly with a Local Google Preview profile.'
+      : 'To verify real Google ID tokens on your Node server, configure GOOGLE_CLIENT_ID (or FIREBASE_PROJECT_ID) in .env and allow this origin in Google Cloud Console.';
+  }
+  previewForm?.classList.toggle('hidden', !isStatic);
+}
+
+async function renderGoogleAuthControls() {
+  const slot = el('authGoogleGisSlot');
+  const fallbackBtn = el('authGoogleBtn');
+  const labelEl = el('authGoogleBtnLabel');
+  if (!slot || !fallbackBtn) return;
+
+  if (labelEl) {
+    labelEl.textContent = currentAuthTab === 'register' ? 'Sign up with Google' : 'Continue with Google';
+  }
+
+  const clientId = getActiveGoogleClientId();
+  if (!clientId) {
+    slot.replaceChildren();
+    slot.classList.add('hidden');
+    fallbackBtn.classList.remove('hidden');
+    return;
+  }
+
+  try {
+    const gis = await loadGoogleIdentityScript();
+    if (el('authGateSection')?.classList.contains('hidden')) return;
+    if (googleInitializedClientId !== clientId) {
+      gis.initialize({
+        client_id: clientId,
+        callback: (response) => {
+          if (response?.credential) {
+            submitGoogleAuthPayload({ idToken: response.credential });
+          } else {
+            showAuthError('Google sign-in did not return an ID token.');
+          }
+        },
+        auto_select: false
+      });
+      googleInitializedClientId = clientId;
+    }
+    const activeTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+    slot.replaceChildren();
+    gis.renderButton(slot, {
+      type: 'standard',
+      theme: activeTheme === 'light' ? 'outline' : 'filled_black',
+      size: 'large',
+      text: currentAuthTab === 'register' ? 'signup_with' : 'continue_with',
+      shape: 'rectangular',
+      width: Math.min(390, Math.max(240, slot.parentElement?.clientWidth || 340))
+    });
+    if (slot.childElementCount > 0) {
+      slot.classList.remove('hidden');
+      fallbackBtn.classList.add('hidden');
+    } else {
+      slot.classList.add('hidden');
+      fallbackBtn.classList.remove('hidden');
+    }
+  } catch {
+    slot.classList.add('hidden');
+    fallbackBtn.classList.remove('hidden');
+  }
+}
+
+function syncRegisterSubmitLabel() {
+  const regBtn = el('authRegisterSubmitBtn');
+  if (!regBtn) return;
+  const mfaChecked = Boolean(el('authRegEnableMfaCheckbox')?.checked);
+  regBtn.textContent = !staticBackend && authState.requireMfa && mfaChecked ? 'Create Vault & Setup MFA' : 'Create Account';
+}
+
 function setAuthTab(tab) {
   const isRegister = tab === 'register';
+  currentAuthTab = isRegister ? 'register' : 'login';
+  el('authGoogleSection')?.classList.remove('hidden');
+  el('authExtraActions')?.classList.remove('hidden');
   el('authSwitchTabs')?.classList.remove('hidden');
   el('authMfaPanel')?.classList.add('hidden');
   pendingMfaChallenge = null;
@@ -2049,15 +2288,34 @@ function setAuthTab(tab) {
   el('authTabRegisterBtn').setAttribute('aria-selected', isRegister ? 'true' : 'false');
   el('authLoginForm').classList.toggle('hidden', isRegister);
   el('authRegisterForm').classList.toggle('hidden', !isRegister);
+  el('authRegMfaRow')?.classList.toggle('hidden', Boolean(staticBackend) || !authState.requireMfa);
+  const loginBtn = el('authLoginSubmitBtn');
+  if (loginBtn) {
+    loginBtn.textContent = 'Sign In';
+  }
+  syncRegisterSubmitLabel();
   clearAuthError();
+  renderGoogleAuthControls();
 }
 
-function showMfaChallengePanel({ mfaToken, mfaSetup = null, headline = '' }) {
-  pendingMfaChallenge = { mfaToken, mfaSetup };
+function showMfaChallengePanel({
+  mfaToken,
+  mfaSetup = null,
+  mfaEnrollmentRequired = Boolean(mfaSetup),
+  allowCancelToDashboard = false,
+  headline = ''
+}) {
+  pendingMfaChallenge = { mfaToken, mfaSetup, mfaEnrollmentRequired, allowCancelToDashboard };
+  el('authGateSection')?.classList.remove('hidden');
+  el('appShell')?.classList.add('hidden');
+  el('authGoogleSection')?.classList.add('hidden');
+  el('authGoogleSetupBox')?.classList.add('hidden');
+  el('authExtraActions')?.classList.add('hidden');
   el('authSwitchTabs')?.classList.add('hidden');
   el('authLoginForm').classList.add('hidden');
   el('authRegisterForm').classList.add('hidden');
   el('authMfaPanel').classList.remove('hidden');
+  el('authMfaSkipBtn')?.classList.toggle('hidden', !mfaEnrollmentRequired || allowCancelToDashboard);
   clearAuthError();
 
   if (headline) {
@@ -2119,6 +2377,24 @@ function showAuthGate({ mode = 'login', allowCancelLocal = false, message = '' }
   el('authFirstRunNotice').classList.toggle('hidden', Boolean(authState.hasRegisteredUsers));
   el('authCancelLocalBtn').classList.toggle('hidden', !allowCancelLocal);
 
+  const isStatic = Boolean(staticBackend);
+  el('authTryDemoBtn')?.classList.toggle('hidden', !isStatic);
+  el('authUseStaticBtn')?.classList.toggle('hidden', !getApiBase());
+  el('authGoogleSetupBox')?.classList.add('hidden');
+  const secBadge = el('authSecurityBadge');
+  if (secBadge) {
+    secBadge.textContent = isStatic ? 'BROWSER VAULT • GOOGLE & LOCAL AUTH' : 'AES-256-GCM INDIVIDUAL VAULT + MFA';
+  }
+  const subText = el('authSubtitleText');
+  if (subText) {
+    subText.textContent = isStatic
+      ? 'Sign in with Google, sign up with an account stored in this browser, or jump into the interactive demo.'
+      : 'Sign in with Google or your EchoTrace account to access your private encrypted recovery vault.';
+  }
+  const srvInput = el('authServerUrlInput');
+  if (srvInput) srvInput.value = getApiBase();
+  updateGoogleSetupDrawerVisibility({ open: false });
+
   setAuthTab(mode);
   if (message) {
     showAuthError(message);
@@ -2134,18 +2410,40 @@ function showDashboardShell() {
   el('openNewDeviceBtn').classList.remove('hidden');
   el('accountControlBar').classList.remove('hidden');
 
-  const isStatic = authState.mode === 'static';
+  const isStaticEnv = Boolean(staticBackend);
+  const isStaticDemo = isStaticEnv && !authState.user;
+  const isStaticAccount = isStaticEnv && Boolean(authState.user);
   const isLoopback = authState.mode === 'loopback';
-  const label = isStatic
-    ? 'Static Preview'
+  const label = isStaticDemo
+    ? 'Static Demo'
     : isLoopback
       ? 'Local Mode'
-      : (authState.user?.displayName || authState.user?.username || 'Owner');
+      : (authState.user?.displayName || authState.user?.email || authState.user?.username || 'Owner');
   el('accountIdentityBadge').textContent = label;
+
+  const avatarImg = el('accountAvatarImg');
+  if (avatarImg) {
+    const avatarUrl = authState.user?.avatarUrl;
+    if (avatarUrl && typeof avatarUrl === 'string' && avatarUrl.startsWith('https://')) {
+      avatarImg.src = avatarUrl;
+      avatarImg.alt = label;
+      avatarImg.classList.remove('hidden');
+    } else {
+      avatarImg.removeAttribute('src');
+      avatarImg.classList.add('hidden');
+    }
+  }
+
+  const providerBadge = el('accountProviderBadge');
+  if (providerBadge) {
+    const isGoogle = authState.user?.authProvider === 'google';
+    providerBadge.classList.toggle('hidden', !isGoogle);
+    if (isGoogle) providerBadge.textContent = 'Google';
+  }
 
   const roleBadge = el('accountRoleBadge');
   if (roleBadge) {
-    const showRole = !isStatic && !isLoopback && authState.user?.role;
+    const showRole = !isStaticEnv && !isLoopback && authState.user?.role;
     roleBadge.classList.toggle('hidden', !showRole);
     if (showRole) {
       roleBadge.textContent = authState.user.role;
@@ -2156,7 +2454,7 @@ function showDashboardShell() {
   if (tenantSelect) {
     const tList = authState.tenants || [];
     tenantSelect.replaceChildren();
-    if (!isStatic && !isLoopback && tList.length > 0) {
+    if (!isStaticDemo && !isLoopback && tList.length > 0) {
       for (const t of tList) {
         const opt = document.createElement('option');
         opt.value = t.tenantId;
@@ -2170,11 +2468,18 @@ function showDashboardShell() {
     }
   }
 
-  el('openAuthGateBtn').textContent = isStatic ? 'Connect Server' : 'Sign In / Sign Up';
-  el('openAuthGateBtn').classList.toggle('hidden', !isLoopback && !isStatic);
-  el('signOutBtn').classList.toggle('hidden', isLoopback || isStatic);
-  el('staticPreviewNotice')?.classList.toggle('hidden', !isStatic);
+  el('openAuthGateBtn').textContent = 'Sign In / Sign Up';
+  el('openAuthGateBtn').classList.toggle('hidden', !isLoopback && !isStaticDemo);
+  el('signOutBtn').classList.toggle('hidden', isLoopback || isStaticDemo);
+  el('staticPreviewNotice')?.classList.toggle('hidden', !isStaticEnv);
   el('inlineConnectServerRow')?.classList.add('hidden');
+  if (isStaticAccount) {
+    el('staticPreviewNotice')?.querySelector('strong') &&
+      (el('staticPreviewNotice').querySelector('strong').textContent = 'Static Browser Vault (Signed In)');
+  } else if (isStaticDemo) {
+    el('staticPreviewNotice')?.querySelector('strong') &&
+      (el('staticPreviewNotice').querySelector('strong').textContent = 'Static Preview Mode (Browser-Local Demo)');
+  }
 }
 
 function handleSessionExpired() {
@@ -2412,23 +2717,100 @@ el('switchToRegisterBtn').addEventListener('click', () => setAuthTab('register')
 el('switchToLoginBtn').addEventListener('click', () => setAuthTab('login'));
 
 el('openAuthGateBtn').addEventListener('click', () => {
-  if (authState.mode === 'static') {
-    const current = getApiBase();
-    const next = window.prompt('Enter EchoTrace backend server URL (e.g. https://your-server.example.com), or leave blank for Static Preview:', current);
-    if (next === null) return;
-    applyServerApiBase(next);
-    return;
-  }
   showAuthGate({
     mode: authState.hasRegisteredUsers ? 'login' : 'register',
-    allowCancelLocal: authState.mode === 'loopback'
+    allowCancelLocal: authState.mode === 'loopback' || authState.mode === 'static'
   });
 });
 
-el('authCancelLocalBtn').addEventListener('click', () => {
+el('authCancelLocalBtn').addEventListener('click', async () => {
   showDashboardShell();
-  renderAll();
-  connectEventStream();
+  if (devices.length === 0) {
+    await loadOwnerWorkspace();
+  } else {
+    renderAll();
+    connectEventStream();
+  }
+});
+
+el('authGoogleBtn')?.addEventListener('click', async () => {
+  clearAuthError();
+  const clientId = getActiveGoogleClientId();
+  if (clientId) {
+    try {
+      const gis = await loadGoogleIdentityScript();
+      await renderGoogleAuthControls();
+      gis.prompt();
+      return;
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  }
+  const fbCfg = getActiveFirebaseAuthConfig();
+  if (fbCfg?.apiKey) {
+    try {
+      await signInWithFirebaseGooglePopup(fbCfg);
+      return;
+    } catch (err) {
+      showAuthError(err.message || 'Firebase Google Sign-In failed.');
+      return;
+    }
+  }
+  updateGoogleSetupDrawerVisibility({ open: el('authGoogleSetupBox')?.classList.contains('hidden') });
+});
+
+el('authSaveGoogleClientBtn')?.addEventListener('click', async () => {
+  clearAuthError();
+  const val = el('authGoogleClientIdInput')?.value.trim() || '';
+  if (!val) {
+    showAuthError('Enter a Google OAuth Web Client ID.');
+    return;
+  }
+  setGoogleClientId(val);
+  await renderGoogleAuthControls();
+  if (!staticBackend && !authState.authProviders?.googleClientId) {
+    showToast('Saved browser Client ID. Ensure GOOGLE_CLIENT_ID is also set in your server .env.');
+  } else {
+    showToast('Google OAuth Client ID saved. Click the Google button to sign in.');
+  }
+});
+
+el('authGooglePreviewForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await submitGoogleAuthPayload({
+    email: el('authGooglePreviewEmail').value.trim(),
+    displayName: el('authGooglePreviewName').value.trim() || undefined
+  });
+});
+
+el('authTryDemoBtn')?.addEventListener('click', async () => {
+  if (!staticBackend) return;
+  try {
+    const res = await staticBackend.request('/api/auth/demo', { method: 'POST' });
+    authState = res;
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast('Static Demo mode active — interactive demo vault loaded.');
+  } catch (err) {
+    showAuthError(err.message || 'Unable to start Static Demo.');
+  }
+});
+
+el('authToggleServerBtn')?.addEventListener('click', () => {
+  const box = el('authServerBox');
+  if (!box) return;
+  box.classList.toggle('hidden');
+  if (!box.classList.contains('hidden')) {
+    el('authServerUrlInput')?.focus();
+  }
+});
+
+el('authApplyServerBtn')?.addEventListener('click', () => {
+  applyServerApiBase(el('authServerUrlInput')?.value || '');
+});
+
+el('authUseStaticBtn')?.addEventListener('click', () => {
+  applyServerApiBase('');
 });
 
 document.querySelectorAll('.password-toggle-btn').forEach((btn) => {
@@ -2441,12 +2823,14 @@ document.querySelectorAll('.password-toggle-btn').forEach((btn) => {
   });
 });
 
+el('authRegEnableMfaCheckbox')?.addEventListener('change', syncRegisterSubmitLabel);
+
 el('authLoginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   clearAuthError();
   const submitBtn = el('authLoginSubmitBtn');
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Verifying credentials...';
+  submitBtn.textContent = 'Signing in...';
   try {
     const res = await apiFetch('/api/auth/login', {
       method: 'POST',
@@ -2459,30 +2843,18 @@ el('authLoginForm').addEventListener('submit', async (e) => {
       el('authLoginForm').reset();
       showMfaChallengePanel({
         mfaToken: res.mfaToken,
+        mfaEnrollmentRequired: Boolean(res.mfaEnrollmentRequired),
         headline: `Enter the 6-digit TOTP code from your authenticator app (or backup recovery code) for ${res.user?.username || 'your account'}.`
       });
       return;
     }
-    if (res.sessionToken && getApiBase()) {
-      setRemoteSessionToken(res.sessionToken);
-    }
-    authState = {
-      ...authState,
-      authenticated: true,
-      mode: 'cookie-session',
-      hasRegisteredUsers: true,
-      user: res.user,
-      tenants: res.tenants || []
-    };
     el('authLoginForm').reset();
-    showDashboardShell();
-    await loadOwnerWorkspace();
-    showToast(`Signed in as ${res.user.displayName || res.user.username}.`);
+    await completeAuthenticatedSession(res, `Signed in as ${res.user.displayName || res.user.username}.`);
   } catch (err) {
     showAuthError(err.message || 'Sign in failed.');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Continue to MFA Challenge';
+    submitBtn.textContent = 'Sign In';
   }
 });
 
@@ -2496,9 +2868,10 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
     return;
   }
 
+  const enableMfa = Boolean(el('authRegEnableMfaCheckbox')?.checked);
   const submitBtn = el('authRegisterSubmitBtn');
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Provisioning vault & MFA...';
+  submitBtn.textContent = 'Creating account...';
   try {
     const res = await apiFetch('/api/auth/register', {
       method: 'POST',
@@ -2506,7 +2879,9 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
         username: el('authRegIdentifier').value.trim(),
         displayName: el('authRegDisplayName').value.trim() || undefined,
         tenantName: el('authRegTenantName')?.value.trim() || undefined,
-        password
+        password,
+        enableMfa,
+        skipMfa: !enableMfa
       })
     });
     if (res.mfaRequired && res.mfaToken) {
@@ -2514,30 +2889,18 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
       showMfaChallengePanel({
         mfaToken: res.mfaToken,
         mfaSetup: res.mfaSetup,
-        headline: `Account & individual encrypted vault created for ${res.user?.username}. Complete TOTP MFA enrollment below to unlock your vault.`
+        mfaEnrollmentRequired: true,
+        headline: `Account created for ${res.user?.username}. Scan the QR code to enable TOTP MFA, or click Skip for now.`
       });
       return;
     }
-    if (res.sessionToken && getApiBase()) {
-      setRemoteSessionToken(res.sessionToken);
-    }
-    authState = {
-      ...authState,
-      authenticated: true,
-      mode: 'cookie-session',
-      hasRegisteredUsers: true,
-      user: res.user,
-      tenants: res.tenants || []
-    };
     el('authRegisterForm').reset();
-    showDashboardShell();
-    await loadOwnerWorkspace();
-    showToast(`Account created for ${res.user.displayName || res.user.username}.`);
+    await completeAuthenticatedSession(res, `Account created for ${res.user.displayName || res.user.username}.`);
   } catch (err) {
     showAuthError(err.message || 'Account creation failed.');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Create Vault & Provision MFA';
+    syncRegisterSubmitLabel();
   }
 });
 
@@ -2559,22 +2922,10 @@ el('authMfaVerifyForm')?.addEventListener('submit', async (e) => {
         code: el('authMfaCodeInput').value.trim()
       })
     });
-    if (res.sessionToken && getApiBase()) {
-      setRemoteSessionToken(res.sessionToken);
-    }
-    pendingMfaChallenge = null;
-    authState = {
-      ...authState,
-      authenticated: true,
-      mfaVerified: true,
-      mode: 'cookie-session',
-      hasRegisteredUsers: true,
-      user: res.user,
-      tenants: res.tenants || []
-    };
-    showDashboardShell();
-    await loadOwnerWorkspace();
-    showToast(`MFA verified (${res.method}). Personal vault unlocked for ${res.user.displayName || res.user.username}.`);
+    await completeAuthenticatedSession(
+      res,
+      `MFA verified (${res.method}). Personal vault unlocked for ${res.user.displayName || res.user.username}.`
+    );
   } catch (err) {
     showAuthError(err.message || 'MFA verification failed.');
   } finally {
@@ -2583,7 +2934,37 @@ el('authMfaVerifyForm')?.addEventListener('submit', async (e) => {
   }
 });
 
+el('authMfaSkipBtn')?.addEventListener('click', async () => {
+  if (!pendingMfaChallenge?.mfaToken) {
+    setAuthTab('login');
+    return;
+  }
+  clearAuthError();
+  const skipBtn = el('authMfaSkipBtn');
+  skipBtn.disabled = true;
+  try {
+    const res = await apiFetch('/api/auth/mfa/skip', {
+      method: 'POST',
+      body: JSON.stringify({ mfaToken: pendingMfaChallenge.mfaToken })
+    });
+    await completeAuthenticatedSession(
+      res,
+      `Signed in as ${res.user.displayName || res.user.username} (MFA skipped — you can enable it anytime in Vault & Workspaces).`
+    );
+  } catch (err) {
+    showAuthError(err.message || 'Could not skip MFA setup.');
+  } finally {
+    skipBtn.disabled = false;
+  }
+});
+
 el('authMfaBackBtn')?.addEventListener('click', () => {
+  if (pendingMfaChallenge?.allowCancelToDashboard) {
+    pendingMfaChallenge = null;
+    showDashboardShell();
+    renderAll();
+    return;
+  }
   setAuthTab('login');
 });
 
@@ -2706,6 +3087,17 @@ el('rotatePersonalVaultBtn')?.addEventListener('click', async () => {
 
 el('rotateMfaSecretBtn')?.addEventListener('click', async () => {
   try {
+    if (!authState.user?.mfaEnabled) {
+      const res = await apiFetch('/api/auth/mfa/enroll', { method: 'POST' });
+      showMfaChallengePanel({
+        mfaToken: res.mfaToken,
+        mfaSetup: res.mfaSetup,
+        mfaEnrollmentRequired: true,
+        allowCancelToDashboard: true,
+        headline: 'Scan the QR code in your authenticator app and enter the 6-digit code to enable TOTP MFA.'
+      });
+      return;
+    }
     const res = await apiFetch('/api/auth/mfa/rotate', { method: 'POST' });
     showToast(`New TOTP secret provisioned: ${res.mfaSetup.secretBase32} (save your ${res.mfaSetup.backupCodes.length} new backup codes).`);
   } catch (err) {
@@ -2763,7 +3155,13 @@ el('signOutBtn').addEventListener('click', async () => {
     hasRegisteredUsers: true,
     user: null
   }));
-  authState = me;
+  authState = {
+    ...me,
+    authProviders: {
+      ...(me.authProviders || {}),
+      googleClientId: me.authProviders?.googleClientId || getGoogleClientId() || null
+    }
+  };
   if (!me.authenticated) {
     showAuthGate({ mode: 'login' });
     showToast('Signed out of EchoTrace vault.');
@@ -2812,18 +3210,14 @@ async function loadOwnerWorkspace() {
 
 async function activateStaticMode() {
   staticBackend = createStaticBackend();
+  const me = await staticBackend.request('/api/auth/me');
   authState = {
-    authenticated: true,
-    mode: 'static',
-    requireAuth: false,
-    requireMfa: false,
-    mfaVerified: false,
-    hasRegisteredUsers: false,
-    user: null,
-    tenants: []
+    ...me,
+    authProviders: {
+      ...(me.authProviders || {}),
+      googleClientId: getGoogleClientId() || null
+    }
   };
-  showDashboardShell();
-  await loadOwnerWorkspace();
   window.addEventListener('storage', async (evt) => {
     if (evt.key !== STATIC_STORAGE_KEY || !staticBackend) return;
     try {
@@ -2837,7 +3231,12 @@ async function activateStaticMode() {
       // Ignore transient storage sync errors.
     }
   });
-  showToast('Static GitHub Pages Mode active — interactive demo vault loaded.');
+  if (!authState.authenticated) {
+    showAuthGate({ mode: authState.hasRegisteredUsers ? 'login' : 'register' });
+    return;
+  }
+  showDashboardShell();
+  await loadOwnerWorkspace();
 }
 
 async function init() {
@@ -2892,6 +3291,9 @@ window.addEventListener('echotrace:theme-changed', () => {
   if (!isLeafletMode()) {
     renderRadarMap(getSelectedDevice());
   }
+  if (!el('authGateSection')?.classList.contains('hidden')) {
+    renderGoogleAuthControls();
+  }
 });
 
 function maybeNotifyBrowser(title, body) {
@@ -2911,12 +3313,16 @@ initSettingsModal({
     renderChecklist();
     if (summary.clearedVaultData && staticBackend) {
       try {
-        const devRes = await staticBackend.request('/api/owner/devices');
-        devices = devRes.devices || [];
-        selectedDeviceId = devices[0]?.id || null;
-        firestoreOverridePoint = null;
-        renderAll();
-        refreshEngineMetrics();
+        clearWorkspaceState();
+        const me = await staticBackend.request('/api/auth/me');
+        authState = {
+          ...me,
+          authProviders: {
+            ...(me.authProviders || {}),
+            googleClientId: getGoogleClientId() || null
+          }
+        };
+        showAuthGate({ mode: 'register' });
       } catch {
         // Ignore refresh error.
       }

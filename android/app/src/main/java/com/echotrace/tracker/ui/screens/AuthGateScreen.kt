@@ -1,5 +1,8 @@
 package com.echotrace.tracker.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,12 +18,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,27 +40,47 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.echotrace.tracker.ui.EchoTraceUiState
 import com.echotrace.tracker.ui.EchoTraceViewModel
 import com.echotrace.tracker.ui.theme.EchoColors
 import com.echotrace.tracker.ui.theme.EchoPanel
 import com.echotrace.tracker.ui.theme.StatusPill
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
+import kotlinx.coroutines.launch
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @Composable
 fun AuthGateScreen(
     state: EchoTraceUiState,
     viewModel: EchoTraceViewModel
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
     var isRegisterMode by rememberSaveable { mutableStateOf(false) }
     var autoPickedInitialTab by rememberSaveable { mutableStateOf(false) }
@@ -65,10 +91,14 @@ fun AuthGateScreen(
     var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var showConfirmPassword by remember { mutableStateOf(false) }
+    var enableMfaOnSignup by rememberSaveable { mutableStateOf(false) }
     var mfaCode by remember { mutableStateOf("") }
 
     var serverUrlInput by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
     var showServerEditor by rememberSaveable { mutableStateOf(false) }
+    var googleClientIdInput by remember(state.googleClientId) { mutableStateOf(state.googleClientId) }
+    var showGoogleConfigEditor by rememberSaveable { mutableStateOf(false) }
+    var googleInFlight by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.authChecked, state.hasRegisteredUsers) {
         if (state.authChecked && !autoPickedInitialTab) {
@@ -197,6 +227,20 @@ fun AuthGateScreen(
                     Text("Verify MFA & Unlock Vault", color = EchoColors.BgCanvas, fontWeight = FontWeight.Bold)
                 }
 
+                if (state.pendingMfaEnrollmentRequired || state.pendingMfaSetup != null) {
+                    OutlinedButton(
+                        onClick = {
+                            mfaCode = ""
+                            viewModel.skipMfaSetup()
+                        },
+                        enabled = !state.isBusy,
+                        border = BorderStroke(1.dp, EchoColors.BorderStrong),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Skip MFA for now")
+                    }
+                }
+
                 TextButton(
                     onClick = {
                         mfaCode = ""
@@ -207,6 +251,121 @@ fun AuthGateScreen(
                     Text("Cancel MFA Challenge")
                 }
             } else {
+                OutlinedButton(
+                    onClick = {
+                        val activeClientId = state.googleClientId.ifBlank { googleClientIdInput.trim() }
+                        if (activeClientId.isBlank()) {
+                            showGoogleConfigEditor = true
+                            viewModel.reportAuthError(
+                                "Set GOOGLE_CLIENT_ID on your EchoTrace server (or add google-services.json) or paste your Web Client ID below."
+                            )
+                            return@OutlinedButton
+                        }
+                        scope.launch {
+                            googleInFlight = true
+                            viewModel.clearAuthError()
+                            try {
+                                val hostActivity = context.findActivity() ?: context
+                                val credentialManager = CredentialManager.create(hostActivity)
+                                val googleOption = GetSignInWithGoogleOption.Builder(activeClientId).build()
+                                val req = GetCredentialRequest.Builder()
+                                    .addCredentialOption(googleOption)
+                                    .build()
+                                val result = credentialManager.getCredential(
+                                    context = hostActivity,
+                                    request = req
+                                )
+                                val cred = result.credential
+                                if (cred is CustomCredential &&
+                                    (cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL ||
+                                        cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_SIWG_CREDENTIAL)
+                                ) {
+                                    val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
+                                    viewModel.signInWithGoogleIdToken(
+                                        idToken = googleCred.idToken,
+                                        serverUrlInput = serverUrlInput,
+                                        enableMfa = if (isRegisterMode) enableMfaOnSignup else null
+                                    )
+                                } else {
+                                    viewModel.reportAuthError("Unexpected credential returned by Google Sign-In.")
+                                }
+                            } catch (_: GetCredentialCancellationException) {
+                                viewModel.reportAuthError("Google Sign-In was cancelled.")
+                            } catch (_: NoCredentialException) {
+                                viewModel.reportAuthError(
+                                    "No Google account credential found on this device. Add a Google account in Android Settings or sign in with email/username."
+                                )
+                            } catch (err: GoogleIdTokenParsingException) {
+                                viewModel.reportAuthError("Invalid Google ID token: ${err.message}")
+                            } catch (err: GetCredentialException) {
+                                viewModel.reportAuthError(err.message ?: "Google Sign-In failed.")
+                            } catch (err: Throwable) {
+                                viewModel.reportAuthError(err.message ?: "Google Sign-In failed.")
+                            } finally {
+                                googleInFlight = false
+                            }
+                        }
+                    },
+                    enabled = !state.isBusy && !googleInFlight,
+                    border = BorderStroke(1.dp, EchoColors.BorderStrong),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (googleInFlight) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.AccountCircle,
+                            contentDescription = null,
+                            tint = EchoColors.Sky,
+                            modifier = Modifier.padding(end = 8.dp).size(18.dp)
+                        )
+                        Text(
+                            text = if (isRegisterMode) "Sign up with Google" else "Continue with Google",
+                            color = EchoColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (showGoogleConfigEditor) {
+                    OutlinedTextField(
+                        value = googleClientIdInput,
+                        onValueChange = { googleClientIdInput = it },
+                        label = { Text("Google OAuth Web Client ID") },
+                        placeholder = { Text("123456-abc.apps.googleusercontent.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.saveGoogleClientIdOverride(googleClientIdInput)
+                            if (googleClientIdInput.isNotBlank()) {
+                                showGoogleConfigEditor = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save Google Client ID")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = EchoColors.BorderSubtle)
+                    Text(
+                        text = "or use email / username",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EchoColors.TextSecondary
+                    )
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = EchoColors.BorderSubtle)
+                }
+
                 OutlinedTextField(
                     value = identifier,
                     onValueChange = {
@@ -288,6 +447,40 @@ fun AuthGateScreen(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    if (state.requireMfa) {
+                        Surface(
+                            onClick = { enableMfaOnSignup = !enableMfaOnSignup },
+                            color = EchoColors.Sky.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, EchoColors.BorderSubtle),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Checkbox(
+                                    checked = enableMfaOnSignup,
+                                    onCheckedChange = { enableMfaOnSignup = it }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Set up TOTP Two-Factor Auth (optional)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = EchoColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Skip now to sign in faster; you can turn it on anytime later.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EchoColors.TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Button(
@@ -298,7 +491,8 @@ fun AuthGateScreen(
                                 displayName = displayName,
                                 password = password,
                                 confirmPassword = confirmPassword,
-                                serverUrlInput = serverUrlInput
+                                serverUrlInput = serverUrlInput,
+                                enableMfa = enableMfaOnSignup
                             )
                         } else {
                             viewModel.loginOwnerAccount(
@@ -322,7 +516,15 @@ fun AuthGateScreen(
                         )
                     } else {
                         Text(
-                            text = if (isRegisterMode) "Create Private Vault Account" else "Continue to MFA",
+                            text = if (isRegisterMode) {
+                                if (enableMfaOnSignup && state.requireMfa) {
+                                    "Create Account & Setup MFA"
+                                } else {
+                                    "Create Private Vault Account"
+                                }
+                            } else {
+                                "Sign In"
+                            },
                             color = EchoColors.BgCanvas,
                             fontWeight = FontWeight.Bold
                         )

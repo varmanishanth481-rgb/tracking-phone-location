@@ -492,3 +492,157 @@ test('Multi-tenant workspace isolation, RBAC role matrix, and privacy-preserving
     await ctx.close();
   }
 });
+
+test('Optional MFA sign-up opt-out, enrollment skip, anti-bypass guards, and later TOTP opt-in flow', async () => {
+  const ctx = await startMultiTenantTestServer();
+  try {
+    // 1. Register explicitly opting out of TOTP MFA during sign-up (skipMfa / enableMfa: false)
+    const optOutRegRes = await fetch(`${ctx.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'skipper@example.com',
+        displayName: 'Skipper User',
+        password: 'StrongPassword123!',
+        enableMfa: false,
+        skipMfa: true
+      })
+    });
+    assert.equal(optOutRegRes.status, 201);
+    const optOutReg = await optOutRegRes.json();
+    assert.equal(optOutReg.mfaRequired, false);
+    assert.equal(optOutReg.mfaSkipped, true);
+    assert.equal(optOutReg.mfaVerified, false);
+    assert.equal(optOutReg.mfaSetup, undefined);
+    assert.equal(optOutReg.user.mfaEnabled, false);
+    assert.equal(optOutReg.user.mfaOptedOut, true);
+    assert.ok(optOutReg.sessionToken);
+
+    const skipperToken = optOutReg.sessionToken;
+
+    // Immediate access to /api/auth/me, /api/auth/mfa/status, /api/owner/devices, /api/tenants, /api/vault
+    const meJson = await (await fetch(`${ctx.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${skipperToken}` }
+    })).json();
+    assert.equal(meJson.authenticated, true);
+    assert.equal(meJson.mfaVerified, false);
+    assert.equal(meJson.mfaOptedOut, true);
+    assert.equal(meJson.user.mfaOptedOut, true);
+
+    const statusJson = await (await fetch(`${ctx.baseUrl}/api/auth/mfa/status`, {
+      headers: { Authorization: `Bearer ${skipperToken}` }
+    })).json();
+    assert.equal(statusJson.enabled, false);
+    assert.equal(statusJson.optedOut, true);
+    assert.equal(statusJson.requireMfa, true);
+
+    const devicesRes = await fetch(`${ctx.baseUrl}/api/owner/devices`, {
+      headers: { Authorization: `Bearer ${skipperToken}` }
+    });
+    assert.equal(devicesRes.status, 200);
+
+    const vaultRes = await fetch(`${ctx.baseUrl}/api/vault`, {
+      headers: { Authorization: `Bearer ${skipperToken}` }
+    });
+    assert.equal(vaultRes.status, 200);
+
+    // Password re-login for opted-out user succeeds without TOTP challenge
+    const reloginRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'skipper@example.com',
+        password: 'StrongPassword123!'
+      })
+    });
+    assert.equal(reloginRes.status, 200);
+    const relogin = await reloginRes.json();
+    assert.equal(relogin.mfaRequired, false);
+    assert.equal(relogin.mfaSkipped, true);
+    assert.ok(relogin.sessionToken);
+
+    // 2. Register without skipMfa -> receives mfaEnrollmentRequired -> skips via POST /api/auth/mfa/skip
+    const deferredRegRes = await fetch(`${ctx.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'deferred@example.com',
+        password: 'StrongPassword123!'
+      })
+    });
+    assert.equal(deferredRegRes.status, 201);
+    const deferredReg = await deferredRegRes.json();
+    assert.equal(deferredReg.mfaRequired, true);
+    assert.equal(deferredReg.mfaEnrollmentRequired, true);
+    assert.ok(deferredReg.mfaToken);
+
+    const skipRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/skip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: deferredReg.mfaToken })
+    });
+    assert.equal(skipRes.status, 200);
+    const skipJson = await skipRes.json();
+    assert.equal(skipJson.mfaRequired, false);
+    assert.equal(skipJson.mfaSkipped, true);
+    assert.equal(skipJson.user.mfaEnabled, false);
+    assert.equal(skipJson.user.mfaOptedOut, true);
+    assert.ok(skipJson.sessionToken);
+
+    // Reusing the same consumed mfaToken to skip again is rejected
+    const replaySkipRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/skip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: deferredReg.mfaToken })
+    });
+    assert.equal(replaySkipRes.status, 403);
+
+    // 3. Opted-out user can later enroll in TOTP via /api/auth/mfa/enroll + /api/auth/mfa/verify
+    const enrollRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/enroll`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${skipJson.sessionToken}` }
+    });
+    assert.equal(enrollRes.status, 200);
+    const enrollJson = await enrollRes.json();
+    assert.equal(enrollJson.mfaRequired, true);
+    assert.equal(enrollJson.mfaEnrollmentRequired, true);
+    assert.ok(enrollJson.mfaToken);
+    assert.ok(enrollJson.mfaSetup.secretBase32);
+
+    const totpCode = generateTotpCode(enrollJson.mfaSetup.secretBase32);
+    const verifyRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: enrollJson.mfaToken, code: totpCode })
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyJson = await verifyRes.json();
+    assert.equal(verifyJson.mfaRequired, false);
+    assert.equal(verifyJson.mfaVerified, true);
+    assert.equal(verifyJson.user.mfaEnabled, true);
+    assert.equal(verifyJson.user.mfaOptedOut, false);
+
+    // After enabling MFA, login MUST require TOTP and /api/auth/mfa/skip MUST be rejected (403)
+    const loginAfterMfaRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'deferred@example.com',
+        password: 'StrongPassword123!'
+      })
+    });
+    assert.equal(loginAfterMfaRes.status, 200);
+    const loginAfterMfa = await loginAfterMfaRes.json();
+    assert.equal(loginAfterMfa.mfaRequired, true);
+    assert.equal(loginAfterMfa.mfaEnrollmentRequired, false);
+
+    const illegalSkipRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/skip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: loginAfterMfa.mfaToken })
+    });
+    assert.equal(illegalSkipRes.status, 403);
+  } finally {
+    await ctx.close();
+  }
+});

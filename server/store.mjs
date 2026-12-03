@@ -400,7 +400,10 @@ export class RecoveryVaultStore {
       tenantTier: ctx?.tenantTier || null,
       permissions: ctx ? getRolePermissions(ctx.role) : [],
       vaultId: ctx?.vaultId || this.getUserVaultRow(row.id)?.id || null,
+      authProvider: row.auth_provider || 'local',
+      avatarUrl: row.avatar_url || null,
       mfaEnabled: Boolean(mfaRow?.enabled),
+      mfaOptedOut: Boolean(row.mfa_opted_out),
       mfaVerifiedAt: mfaRow?.verified_at || null,
       createdAt: row.created_at
     };
@@ -444,7 +447,161 @@ export class RecoveryVaultStore {
     };
   }
 
-  async registerOwnerUser({ username, email, displayName, identifier, password, tenantName } = {}) {
+  async generateMfaCredentials(accountName) {
+    const totpSecret = generateTotpSecret(20);
+    const totpSecretEnc = this.cryptoVault.encryptString(totpSecret);
+    const backupCodes = generateBackupCodes(8);
+    const hashedBackupCodes = await Promise.all(
+      backupCodes.map(async (code) => ({
+        id: generateId('mbk_'),
+        hash: await hashSecret(normalizeBackupCode(code))
+      }))
+    );
+    return {
+      totpSecret,
+      totpSecretEnc,
+      hashedBackupCodes,
+      mfaSetup: {
+        secretBase32: totpSecret,
+        otpauthUri: buildOtpAuthUri({ secret: totpSecret, accountName }),
+        backupCodes
+      }
+    };
+  }
+
+  async provisionOwnerAccount({
+    username,
+    email = null,
+    displayName = null,
+    passwordHash,
+    authProvider = 'local',
+    googleSub = null,
+    avatarUrl = null,
+    tenantName = null,
+    mfaOptedOut = false
+  }) {
+    const userId = generateId('usr_');
+    const tenantId = generateId('ten_');
+    const membershipId = generateId('mem_');
+    const vaultId = generateId('vlt_');
+    const createdAt = new Date().toISOString();
+
+    const cleanTenantName =
+      sanitizeText(tenantName, 64) || `${displayName || username}'s Private Vault`;
+    const slugBase = username.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'vault';
+    const tenantSlug = `${slugBase}-${crypto.randomBytes(3).toString('hex')}`;
+
+    const vaultKeys = this.cryptoVault.provisionIndividualVaultKeys({
+      vaultId,
+      userId,
+      tenantId,
+      keyVersion: 1
+    });
+    const initialProfileEnc = this.cryptoVault.encryptForUserVault(
+      { dek: vaultKeys.dek, tenantId, userId, vaultId, recordScope: 'profile' },
+      {
+        fullName: displayName || '',
+        recoveryEmail: email || '',
+        recoveryPhone: '',
+        emergencyContactName: '',
+        emergencyContactPhone: '',
+        medicalSafetyNote: '',
+        homeDistrict: ''
+      }
+    );
+
+    const mfaCreds = mfaOptedOut
+      ? null
+      : await this.generateMfaCredentials(email || username);
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO users (
+             id, username, email, display_name, password_hash, role, auth_provider, google_sub, avatar_url, mfa_opted_out, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          userId,
+          username,
+          email,
+          displayName,
+          passwordHash,
+          'tenant_admin',
+          authProvider,
+          googleSub,
+          avatarUrl,
+          mfaOptedOut ? 1 : 0,
+          createdAt
+        );
+
+      this.db.db
+        .prepare(
+          `INSERT INTO tenants (id, slug, name, tier, isolation_mode, owner_user_id, created_at, updated_at)
+           VALUES (?, ?, ?, 'personal', 'strict', ?, ?, ?)`
+        )
+        .run(tenantId, tenantSlug, cleanTenantName, userId, createdAt, createdAt);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO tenant_memberships (id, tenant_id, user_id, role, status, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, 'tenant_admin', 'active', ?, ?, ?)`
+        )
+        .run(membershipId, tenantId, userId, userId, createdAt, createdAt);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO user_vaults (
+             id, user_id, tenant_id, key_version, dek_wrapped, x25519_public_key, x25519_private_key_wrapped, profile_enc, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          vaultId,
+          userId,
+          tenantId,
+          1,
+          vaultKeys.dekWrapped,
+          vaultKeys.x25519PublicKey,
+          vaultKeys.x25519PrivateKeyWrapped,
+          initialProfileEnc,
+          createdAt,
+          createdAt
+        );
+
+      if (mfaCreds) {
+        this.db.db
+          .prepare(
+            `INSERT INTO user_mfa (user_id, totp_secret_enc, enabled, verified_at, last_used_step, created_at, updated_at)
+             VALUES (?, ?, 0, NULL, NULL, ?, ?)`
+          )
+          .run(userId, mfaCreds.totpSecretEnc, createdAt, createdAt);
+
+        const insertCode = this.db.db.prepare(
+          'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+        );
+        for (const item of mfaCreds.hashedBackupCodes) {
+          insertCode.run(item.id, userId, item.hash, createdAt);
+        }
+      }
+    });
+
+    const user = this.getUserById(userId, tenantId);
+    return {
+      user,
+      mfaSetup: mfaCreds ? mfaCreds.mfaSetup : null
+    };
+  }
+
+  async registerOwnerUser({
+    username,
+    email,
+    displayName,
+    identifier,
+    password,
+    tenantName,
+    skipMfa,
+    enableMfa
+  } = {}) {
     const rawPrimary = sanitizeText(username || identifier || email, 120).toLowerCase();
     const rawEmail = sanitizeText(email, 120).toLowerCase();
     const isValidEmail = (val) => /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/.test(val);
@@ -487,108 +644,113 @@ export class RecoveryVaultStore {
       throw new StoreError('An account with that username or email already exists.', 409, 'USER_EXISTS');
     }
 
-    const userId = generateId('usr_');
-    const tenantId = generateId('ten_');
-    const membershipId = generateId('mem_');
-    const vaultId = generateId('vlt_');
+    const mfaOptedOut = skipMfa === true || enableMfa === false;
     const passwordHash = await hashSecret(password);
-    const createdAt = new Date().toISOString();
-
-    const cleanTenantName =
-      sanitizeText(tenantName, 64) || `${cleanDisplayName || cleanUser}'s Private Vault`;
-    const slugBase = cleanUser.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'vault';
-    const tenantSlug = `${slugBase}-${crypto.randomBytes(3).toString('hex')}`;
-
-    const vaultKeys = this.cryptoVault.provisionIndividualVaultKeys({
-      vaultId,
-      userId,
-      tenantId,
-      keyVersion: 1
+    const provisioned = await this.provisionOwnerAccount({
+      username: cleanUser,
+      email: cleanEmail,
+      displayName: cleanDisplayName,
+      passwordHash,
+      authProvider: 'local',
+      tenantName,
+      mfaOptedOut
     });
-    const initialProfileEnc = this.cryptoVault.encryptForUserVault(
-      { dek: vaultKeys.dek, tenantId, userId, vaultId, recordScope: 'profile' },
-      {
-        fullName: cleanDisplayName || '',
-        recoveryEmail: cleanEmail || '',
-        recoveryPhone: '',
-        emergencyContactName: '',
-        emergencyContactPhone: '',
-        medicalSafetyNote: '',
-        homeDistrict: ''
-      }
-    );
-
-    const totpSecret = generateTotpSecret(20);
-    const totpSecretEnc = this.cryptoVault.encryptString(totpSecret);
-    const backupCodes = generateBackupCodes(8);
-    const hashedBackupCodes = await Promise.all(
-      backupCodes.map(async (code) => ({
-        id: generateId('mbk_'),
-        hash: await hashSecret(normalizeBackupCode(code))
-      }))
-    );
-
-    this.db.runInTransaction(() => {
-      this.db.db
-        .prepare('INSERT INTO users (id, username, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(userId, cleanUser, cleanEmail, cleanDisplayName, passwordHash, 'tenant_admin', createdAt);
-
-      this.db.db
-        .prepare(
-          `INSERT INTO tenants (id, slug, name, tier, isolation_mode, owner_user_id, created_at, updated_at)
-           VALUES (?, ?, ?, 'personal', 'strict', ?, ?, ?)`
-        )
-        .run(tenantId, tenantSlug, cleanTenantName, userId, createdAt, createdAt);
-
-      this.db.db
-        .prepare(
-          `INSERT INTO tenant_memberships (id, tenant_id, user_id, role, status, invited_by, created_at, updated_at)
-           VALUES (?, ?, ?, 'tenant_admin', 'active', ?, ?, ?)`
-        )
-        .run(membershipId, tenantId, userId, userId, createdAt, createdAt);
-
-      this.db.db
-        .prepare(
-          `INSERT INTO user_vaults (
-             id, user_id, tenant_id, key_version, dek_wrapped, x25519_public_key, x25519_private_key_wrapped, profile_enc, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          vaultId,
-          userId,
-          tenantId,
-          1,
-          vaultKeys.dekWrapped,
-          vaultKeys.x25519PublicKey,
-          vaultKeys.x25519PrivateKeyWrapped,
-          initialProfileEnc,
-          createdAt,
-          createdAt
-        );
-
-      this.db.db
-        .prepare(
-          `INSERT INTO user_mfa (user_id, totp_secret_enc, enabled, verified_at, last_used_step, created_at, updated_at)
-           VALUES (?, ?, 0, NULL, NULL, ?, ?)`
-        )
-        .run(userId, totpSecretEnc, createdAt, createdAt);
-
-      const insertCode = this.db.db.prepare(
-        'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
-      );
-      for (const item of hashedBackupCodes) {
-        insertCode.run(item.id, userId, item.hash, createdAt);
-      }
-    });
-
-    const user = this.getUserById(userId, tenantId);
     return {
-      ...user,
-      mfaSetup: {
-        secretBase32: totpSecret,
-        otpauthUri: buildOtpAuthUri({ secret: totpSecret, accountName: cleanEmail || cleanUser }),
-        backupCodes
+      ...provisioned.user,
+      mfaSetup: provisioned.mfaSetup
+    };
+  }
+
+  async authenticateGoogleUser({
+    sub,
+    email,
+    emailVerified = false,
+    displayName = null,
+    avatarUrl = null,
+    tenantName = null,
+    skipMfa,
+    enableMfa
+  } = {}) {
+    const cleanSub = sanitizeText(sub, 128);
+    const cleanEmail = sanitizeText(email, 120).toLowerCase();
+    const isValidEmail = (val) => /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/.test(val);
+
+    if (!cleanSub) {
+      throw new StoreError('Google account subject identifier is missing.', 401, 'INVALID_GOOGLE_TOKEN');
+    }
+    if (!cleanEmail || !isValidEmail(cleanEmail)) {
+      throw new StoreError('Google account email is invalid.', 401, 'INVALID_GOOGLE_TOKEN');
+    }
+    if (!emailVerified) {
+      throw new StoreError('Google account email must be verified.', 401, 'GOOGLE_EMAIL_UNVERIFIED');
+    }
+
+    const cleanDisplayName = sanitizeText(displayName, 60) || null;
+    const cleanAvatarUrl = typeof avatarUrl === 'string' && avatarUrl.startsWith('https://') ? avatarUrl.slice(0, 500) : null;
+
+    const existingBySub = this.db.db
+      .prepare('SELECT * FROM users WHERE google_sub = ? LIMIT 1')
+      .get(cleanSub);
+
+    if (existingBySub) {
+      this.db.db
+        .prepare(
+          `UPDATE users
+           SET display_name = COALESCE(NULLIF(display_name, ''), ?),
+               avatar_url = COALESCE(?, avatar_url),
+               email = COALESCE(email, ?)
+           WHERE id = ?`
+        )
+        .run(cleanDisplayName, cleanAvatarUrl, cleanEmail, existingBySub.id);
+      return {
+        user: this.getUserById(existingBySub.id),
+        isNewUser: false,
+        mfaSetup: null
+      };
+    }
+
+    const existingByEmail = this.db.db
+      .prepare('SELECT * FROM users WHERE email = ? OR username = ? LIMIT 1')
+      .get(cleanEmail, cleanEmail);
+
+    if (existingByEmail) {
+      if (existingByEmail.google_sub && existingByEmail.google_sub !== cleanSub) {
+        throw new StoreError('This email is already linked to a different Google account.', 409, 'GOOGLE_ACCOUNT_CONFLICT');
       }
+      this.db.db
+        .prepare(
+          `UPDATE users
+           SET google_sub = ?,
+               email = COALESCE(email, ?),
+               display_name = COALESCE(NULLIF(display_name, ''), ?),
+               avatar_url = COALESCE(?, avatar_url)
+           WHERE id = ?`
+        )
+        .run(cleanSub, cleanEmail, cleanDisplayName, cleanAvatarUrl, existingByEmail.id);
+      return {
+        user: this.getUserById(existingByEmail.id),
+        isNewUser: false,
+        mfaSetup: null
+      };
+    }
+
+    const mfaOptedOut = skipMfa === true || enableMfa === false;
+    const provisioned = await this.provisionOwnerAccount({
+      username: cleanEmail,
+      email: cleanEmail,
+      displayName: cleanDisplayName || cleanEmail.split('@')[0],
+      passwordHash: 'oauth:google',
+      authProvider: 'google',
+      googleSub: cleanSub,
+      avatarUrl: cleanAvatarUrl,
+      tenantName,
+      mfaOptedOut
+    });
+
+    return {
+      user: provisioned.user,
+      isNewUser: true,
+      mfaSetup: provisioned.mfaSetup
     };
   }
 
@@ -621,11 +783,14 @@ export class RecoveryVaultStore {
     }
     const nowIso = new Date(nowMs).toISOString();
     if (totpRes.valid) {
-      this.db.db
-        .prepare(
-          `UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), last_used_step = ?, updated_at = ? WHERE user_id = ?`
-        )
-        .run(nowIso, totpRes.matchedStep, nowIso, userId);
+      this.db.runInTransaction(() => {
+        this.db.db
+          .prepare(
+            `UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), last_used_step = ?, updated_at = ? WHERE user_id = ?`
+          )
+          .run(nowIso, totpRes.matchedStep, nowIso, userId);
+        this.db.db.prepare('UPDATE users SET mfa_opted_out = 0 WHERE id = ?').run(userId);
+      });
       return { valid: true, method: 'totp' };
     }
 
@@ -637,15 +802,22 @@ export class RecoveryVaultStore {
       for (const item of candidates) {
         const match = await verifySecret(normalizedBackup, item.code_hash);
         if (match) {
-          const upd = this.db.db
-            .prepare('UPDATE mfa_backup_codes SET used_at = ? WHERE id = ? AND used_at IS NULL')
-            .run(nowIso, item.id);
-          if (upd.changes === 1) {
-            this.db.db
-              .prepare(
-                'UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), updated_at = ? WHERE user_id = ?'
-              )
-              .run(nowIso, nowIso, userId);
+          let claimed = false;
+          this.db.runInTransaction(() => {
+            const upd = this.db.db
+              .prepare('UPDATE mfa_backup_codes SET used_at = ? WHERE id = ? AND used_at IS NULL')
+              .run(nowIso, item.id);
+            if (upd.changes === 1) {
+              claimed = true;
+              this.db.db
+                .prepare(
+                  'UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), updated_at = ? WHERE user_id = ?'
+                )
+                .run(nowIso, nowIso, userId);
+              this.db.db.prepare('UPDATE users SET mfa_opted_out = 0 WHERE id = ?').run(userId);
+            }
+          });
+          if (claimed) {
             const remaining = this.db.db
               .prepare('SELECT COUNT(*) AS c FROM mfa_backup_codes WHERE user_id = ? AND used_at IS NULL')
               .get(userId).c;
@@ -658,13 +830,69 @@ export class RecoveryVaultStore {
     return { valid: false, reason: 'INVALID_MFA_CODE' };
   }
 
+  skipUserMfaEnrollment(userId) {
+    const userRow = this.db.db.prepare('SELECT id, mfa_opted_out FROM users WHERE id = ?').get(userId);
+    if (!userRow) {
+      throw new StoreError('Account no longer exists.', 404, 'USER_NOT_FOUND');
+    }
+    const mfaRow = this.db.db.prepare('SELECT enabled FROM user_mfa WHERE user_id = ?').get(userId);
+    if (mfaRow?.enabled) {
+      throw new StoreError('TOTP MFA is already enabled on this account and cannot be skipped.', 403, 'MFA_ALREADY_ENABLED');
+    }
+    if (userRow.mfa_opted_out) {
+      throw new StoreError('MFA setup has already been skipped for this enrollment challenge.', 403, 'MFA_SKIP_ALREADY_USED');
+    }
+    this.db.runInTransaction(() => {
+      this.db.db.prepare('UPDATE users SET mfa_opted_out = 1 WHERE id = ?').run(userId);
+      this.db.db.prepare('DELETE FROM mfa_backup_codes WHERE user_id = ?').run(userId);
+      this.db.db.prepare('DELETE FROM user_mfa WHERE user_id = ?').run(userId);
+    });
+    return this.getUserById(userId);
+  }
+
+  async prepareUserMfaEnrollment(userId) {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new StoreError('User not found.', 404, 'USER_NOT_FOUND');
+    }
+    const creds = await this.generateMfaCredentials(user.email || user.username);
+    const nowIso = new Date().toISOString();
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO user_mfa (user_id, totp_secret_enc, enabled, verified_at, last_used_step, created_at, updated_at)
+           VALUES (?, ?, 0, NULL, NULL, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             totp_secret_enc = excluded.totp_secret_enc,
+             enabled = 0,
+             verified_at = NULL,
+             last_used_step = NULL,
+             updated_at = excluded.updated_at`
+        )
+        .run(userId, creds.totpSecretEnc, nowIso, nowIso);
+
+      this.db.db.prepare('DELETE FROM mfa_backup_codes WHERE user_id = ?').run(userId);
+      const insertCode = this.db.db.prepare(
+        'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+      );
+      for (const item of creds.hashedBackupCodes) {
+        insertCode.run(item.id, userId, item.hash, nowIso);
+      }
+    });
+
+    return creds.mfaSetup;
+  }
+
   getMfaStatus(userId) {
+    const userRow = this.db.db.prepare('SELECT mfa_opted_out FROM users WHERE id = ?').get(userId);
     const mfaRow = this.db.db.prepare('SELECT enabled, verified_at, updated_at FROM user_mfa WHERE user_id = ?').get(userId);
     const remaining = this.db.db
       .prepare('SELECT COUNT(*) AS c FROM mfa_backup_codes WHERE user_id = ? AND used_at IS NULL')
       .get(userId).c;
     return {
       enabled: Boolean(mfaRow?.enabled),
+      optedOut: Boolean(userRow?.mfa_opted_out),
       verifiedAt: mfaRow?.verified_at || null,
       updatedAt: mfaRow?.updated_at || null,
       remainingBackupCodes: remaining
@@ -676,15 +904,7 @@ export class RecoveryVaultStore {
     if (!user) {
       throw new StoreError('User not found.', 404, 'USER_NOT_FOUND');
     }
-    const totpSecret = generateTotpSecret(20);
-    const totpSecretEnc = this.cryptoVault.encryptString(totpSecret);
-    const backupCodes = generateBackupCodes(8);
-    const hashedCodes = await Promise.all(
-      backupCodes.map(async (code) => ({
-        id: generateId('mbk_'),
-        hash: await hashSecret(normalizeBackupCode(code))
-      }))
-    );
+    const creds = await this.generateMfaCredentials(user.email || user.username);
     const nowIso = new Date().toISOString();
 
     this.db.runInTransaction(() => {
@@ -698,21 +918,20 @@ export class RecoveryVaultStore {
              last_used_step = NULL,
              updated_at = excluded.updated_at`
         )
-        .run(userId, totpSecretEnc, nowIso, nowIso, nowIso);
+        .run(userId, creds.totpSecretEnc, nowIso, nowIso, nowIso);
 
+      this.db.db.prepare('UPDATE users SET mfa_opted_out = 0 WHERE id = ?').run(userId);
       this.db.db.prepare('DELETE FROM mfa_backup_codes WHERE user_id = ?').run(userId);
       const insertCode = this.db.db.prepare(
         'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
       );
-      for (const item of hashedCodes) {
+      for (const item of creds.hashedBackupCodes) {
         insertCode.run(item.id, userId, item.hash, nowIso);
       }
     });
 
     return {
-      secretBase32: totpSecret,
-      otpauthUri: buildOtpAuthUri({ secret: totpSecret, accountName: user.email || user.username }),
-      backupCodes,
+      ...creds.mfaSetup,
       rotatedAt: nowIso
     };
   }

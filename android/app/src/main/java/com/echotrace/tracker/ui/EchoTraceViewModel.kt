@@ -31,6 +31,7 @@ import com.echotrace.tracker.network.OwnerWsEvent
 import com.echotrace.tracker.util.AlarmTonePlayer
 import com.echotrace.tracker.util.QrCodeRenderer
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -64,10 +65,14 @@ data class EchoTraceUiState(
     val isAuthenticated: Boolean = false,
     val authMode: String? = null,
     val requireAuth: Boolean = true,
+    val requireMfa: Boolean = true,
     val hasRegisteredUsers: Boolean = false,
+    val googleAuthAvailable: Boolean = false,
+    val googleClientId: String = "",
     val currentUser: OwnerUser? = null,
     val authError: String? = null,
     val pendingMfaToken: String? = null,
+    val pendingMfaEnrollmentRequired: Boolean = false,
     val pendingMfaSetup: MfaSetupInfo? = null,
     val pairedDeviceId: String = "",
     val pairedBeaconToken: String = "",
@@ -159,6 +164,8 @@ class EchoTraceViewModel @Inject constructor(
             ownerKey = prefs.ownerKey,
             isAuthenticated = prefs.hasOwnerCredentials(),
             currentUser = prefs.loadSavedOwnerUser(),
+            googleClientId = resolveEffectiveGoogleClientId(),
+            googleAuthAvailable = resolveEffectiveGoogleClientId().isNotBlank(),
             pairedDeviceId = prefs.pairedDeviceId,
             pairedBeaconToken = prefs.pairedBeaconToken,
             pairedDeviceName = prefs.pairedDeviceName,
@@ -239,6 +246,35 @@ class EchoTraceViewModel @Inject constructor(
 
     fun clearAuthError() {
         _uiState.update { it.copy(authError = null) }
+    }
+
+    fun reportAuthError(message: String) {
+        _uiState.update { it.copy(isBusy = false, authError = message) }
+    }
+
+    fun saveGoogleClientIdOverride(clientId: String) {
+        prefs.googleClientId = clientId.trim()
+        val resolved = resolveEffectiveGoogleClientId(_uiState.value.googleClientId.takeIf { it.isNotBlank() })
+        _uiState.update {
+            it.copy(
+                googleClientId = prefs.googleClientId.ifBlank { resolved },
+                googleAuthAvailable = prefs.googleClientId.isNotBlank() || resolved.isNotBlank(),
+                authError = null
+            )
+        }
+        setMessage(
+            if (prefs.googleClientId.isNotBlank()) "Google OAuth Client ID saved."
+            else "Cleared local Google Client ID override."
+        )
+    }
+
+    private fun resolveEffectiveGoogleClientId(serverClientId: String? = null): String {
+        val fromServer = serverClientId?.trim().orEmpty()
+        if (fromServer.isNotBlank()) return fromServer
+        val fromPrefs = prefs.googleClientId.trim()
+        if (fromPrefs.isNotBlank()) return fromPrefs
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        return if (resId != 0) runCatching { context.getString(resId).trim() }.getOrDefault("") else ""
     }
 
     fun updateServerConfig(url: String, ownerKey: String) {
@@ -375,34 +411,42 @@ class EchoTraceViewModel @Inject constructor(
             }
 
             val authMe = runCatching { apiClient.getAuthMe() }.getOrNull()
-            if (authMe != null && !authMe.authenticated) {
-                prefs.clearOwnerSession()
-                wsManager.disconnectOwner()
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        serverReachable = true,
-                        authChecked = true,
-                        isAuthenticated = false,
-                        authMode = null,
-                        requireAuth = authMe.requireAuth,
-                        hasRegisteredUsers = authMe.hasRegisteredUsers,
-                        currentUser = null,
-                        devices = emptyList(),
-                        selectedDeviceId = null
-                    )
-                }
-                return@launch
-            }
-
             if (authMe != null) {
+                val effectiveGoogleClientId = resolveEffectiveGoogleClientId(authMe.authProviders.googleClientId)
+                val googleAvailable = authMe.authProviders.googleEnabled || effectiveGoogleClientId.isNotBlank()
+                if (!authMe.authenticated) {
+                    prefs.clearOwnerSession()
+                    wsManager.disconnectOwner()
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            serverReachable = true,
+                            authChecked = true,
+                            isAuthenticated = false,
+                            authMode = null,
+                            requireAuth = authMe.requireAuth,
+                            requireMfa = authMe.requireMfa,
+                            hasRegisteredUsers = authMe.hasRegisteredUsers,
+                            googleAuthAvailable = googleAvailable,
+                            googleClientId = effectiveGoogleClientId,
+                            currentUser = null,
+                            devices = emptyList(),
+                            selectedDeviceId = null
+                        )
+                    }
+                    return@launch
+                }
+
                 _uiState.update {
                     it.copy(
                         authChecked = true,
                         isAuthenticated = true,
                         authMode = authMe.mode,
                         requireAuth = authMe.requireAuth,
+                        requireMfa = authMe.requireMfa,
                         hasRegisteredUsers = authMe.hasRegisteredUsers,
+                        googleAuthAvailable = googleAvailable,
+                        googleClientId = effectiveGoogleClientId,
                         currentUser = authMe.user ?: it.currentUser
                     )
                 }
@@ -438,6 +482,35 @@ class EchoTraceViewModel @Inject constructor(
         }
     }
 
+    private fun handleAuthSessionOutcome(session: com.echotrace.tracker.data.AuthSessionResponse, successMessage: String) {
+        if (session.mfaRequired && !session.mfaToken.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    pendingMfaToken = session.mfaToken,
+                    pendingMfaEnrollmentRequired = session.mfaEnrollmentRequired,
+                    pendingMfaSetup = session.mfaSetup,
+                    authError = null
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isAuthenticated = true,
+                authMode = "bearer-session",
+                hasRegisteredUsers = true,
+                currentUser = session.user,
+                pendingMfaToken = null,
+                pendingMfaEnrollmentRequired = false,
+                pendingMfaSetup = null,
+                authError = null
+            )
+        }
+        setMessage(successMessage)
+        refreshServerAndDevices()
+    }
+
     fun loginOwnerAccount(identifier: String, password: String, serverUrlInput: String? = null) {
         val cleanId = identifier.trim()
         if (cleanId.isBlank() || password.isBlank()) {
@@ -451,30 +524,7 @@ class EchoTraceViewModel @Inject constructor(
             _uiState.update { it.copy(isBusy = true, authError = null, serverUrl = prefs.serverBaseUrl) }
             runCatching { apiClient.loginOwner(cleanId, password) }
                 .onSuccess { session ->
-                    if (session.mfaRequired && !session.mfaToken.isNullOrBlank()) {
-                        _uiState.update {
-                            it.copy(
-                                isBusy = false,
-                                pendingMfaToken = session.mfaToken,
-                                pendingMfaSetup = session.mfaSetup,
-                                authError = null
-                            )
-                        }
-                        return@onSuccess
-                    }
-                    _uiState.update {
-                        it.copy(
-                            isAuthenticated = true,
-                            authMode = "bearer-session",
-                            hasRegisteredUsers = true,
-                            currentUser = session.user,
-                            pendingMfaToken = null,
-                            pendingMfaSetup = null,
-                            authError = null
-                        )
-                    }
-                    setMessage("Signed in as ${session.user.displayName ?: session.user.username}.")
-                    refreshServerAndDevices()
+                    handleAuthSessionOutcome(session, "Signed in as ${session.user.displayName ?: session.user.username}.")
                 }
                 .onFailure { err ->
                     _uiState.update {
@@ -492,7 +542,8 @@ class EchoTraceViewModel @Inject constructor(
         displayName: String,
         password: String,
         confirmPassword: String,
-        serverUrlInput: String? = null
+        serverUrlInput: String? = null,
+        enableMfa: Boolean = false
     ) {
         val cleanId = identifier.trim()
         if (cleanId.isBlank()) {
@@ -512,38 +563,83 @@ class EchoTraceViewModel @Inject constructor(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, authError = null, serverUrl = prefs.serverBaseUrl) }
-            runCatching { apiClient.registerOwner(cleanId, password, displayName.ifBlank { null }) }
+            runCatching { apiClient.registerOwner(cleanId, password, displayName.ifBlank { null }, enableMfa = enableMfa) }
                 .onSuccess { session ->
-                    if (session.mfaRequired && !session.mfaToken.isNullOrBlank()) {
-                        _uiState.update {
-                            it.copy(
-                                isBusy = false,
-                                pendingMfaToken = session.mfaToken,
-                                pendingMfaSetup = session.mfaSetup,
-                                authError = null
-                            )
-                        }
-                        return@onSuccess
-                    }
-                    _uiState.update {
-                        it.copy(
-                            isAuthenticated = true,
-                            authMode = "bearer-session",
-                            hasRegisteredUsers = true,
-                            currentUser = session.user,
-                            pendingMfaToken = null,
-                            pendingMfaSetup = null,
-                            authError = null
-                        )
-                    }
-                    setMessage("Account created for ${session.user.displayName ?: session.user.username}.")
-                    refreshServerAndDevices()
+                    handleAuthSessionOutcome(session, "Account created for ${session.user.displayName ?: session.user.username}.")
                 }
                 .onFailure { err ->
                     _uiState.update {
                         it.copy(
                             isBusy = false,
                             authError = err.message ?: "Account creation failed."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun signInWithGoogleIdToken(
+        idToken: String,
+        serverUrlInput: String? = null,
+        enableMfa: Boolean? = null
+    ) {
+        val cleanToken = idToken.trim()
+        if (cleanToken.isBlank()) {
+            _uiState.update { it.copy(authError = "Google ID token was empty.") }
+            return
+        }
+        if (!serverUrlInput.isNullOrBlank()) {
+            prefs.serverBaseUrl = serverUrlInput
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, authError = null, serverUrl = prefs.serverBaseUrl) }
+            if (consentManager.isFirebaseConfigured()) {
+                runCatching {
+                    val cred = GoogleAuthProvider.getCredential(cleanToken, null)
+                    FirebaseAuth.getInstance().signInWithCredential(cred)
+                }
+            }
+            runCatching {
+                apiClient.loginWithGoogle(
+                    idToken = cleanToken,
+                    enableMfa = enableMfa,
+                    skipMfa = enableMfa?.let { !it }
+                )
+            }
+                .onSuccess { session ->
+                    handleAuthSessionOutcome(
+                        session,
+                        "Signed in with Google as ${session.user.displayName ?: session.user.email ?: session.user.username}."
+                    )
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            authError = err.message ?: "Google sign-in failed."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun skipMfaSetup() {
+        val token = _uiState.value.pendingMfaToken
+        if (token.isNullOrBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, authError = null) }
+            runCatching { apiClient.skipMfa(token) }
+                .onSuccess { session ->
+                    handleAuthSessionOutcome(
+                        session,
+                        "MFA skipped for now. You can enable TOTP authenticator anytime later."
+                    )
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            authError = err.message ?: "Could not skip MFA setup."
                         )
                     }
                 }
@@ -562,19 +658,7 @@ class EchoTraceViewModel @Inject constructor(
             _uiState.update { it.copy(isBusy = true, authError = null) }
             runCatching { apiClient.verifyMfa(token, clean) }
                 .onSuccess { session ->
-                    _uiState.update {
-                        it.copy(
-                            isAuthenticated = true,
-                            authMode = "bearer-session",
-                            hasRegisteredUsers = true,
-                            currentUser = session.user,
-                            pendingMfaToken = null,
-                            pendingMfaSetup = null,
-                            authError = null
-                        )
-                    }
-                    setMessage("MFA verified. Private vault unlocked.")
-                    refreshServerAndDevices()
+                    handleAuthSessionOutcome(session, "MFA verified. Private vault unlocked.")
                 }
                 .onFailure { err ->
                     _uiState.update {
@@ -588,13 +672,23 @@ class EchoTraceViewModel @Inject constructor(
     }
 
     fun cancelMfaChallenge() {
-        _uiState.update { it.copy(pendingMfaToken = null, pendingMfaSetup = null, authError = null) }
+        _uiState.update {
+            it.copy(
+                pendingMfaToken = null,
+                pendingMfaEnrollmentRequired = false,
+                pendingMfaSetup = null,
+                authError = null
+            )
+        }
     }
 
     fun logoutOwnerAccount() {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             runCatching { apiClient.logoutOwner() }
+            if (consentManager.isFirebaseConfigured()) {
+                runCatching { FirebaseAuth.getInstance().signOut() }
+            }
             wsManager.disconnectOwner()
             _uiState.update {
                 it.copy(

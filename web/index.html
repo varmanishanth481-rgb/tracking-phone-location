@@ -40,6 +40,8 @@
       <div id="accountControlBar" class="account-bar hidden">
         <select id="tenantSwitcherSelect" class="select hidden" aria-label="Active workspace" style="width: auto; min-width: 140px; padding: 4px 8px; font-size: 0.78rem;"></select>
         <span id="accountRoleBadge" class="badge badge-emerald hidden">tenant_admin</span>
+        <span id="accountProviderBadge" class="badge badge-demo hidden">Google</span>
+        <img id="accountAvatarImg" class="account-avatar hidden" alt="" referrerpolicy="no-referrer" />
         <span id="accountIdentityBadge" class="badge badge-demo">Owner</span>
         <button id="openAuthGateBtn" class="btn btn-sm hidden" type="button">Sign In / Sign Up</button>
         <button id="signOutBtn" class="btn btn-sm hidden" type="button">Sign Out</button>
@@ -53,26 +55,60 @@
     <div class="panel auth-card stack-md">
       <div class="stack-sm">
         <div class="row-wrap" style="justify-content: space-between;">
-          <span class="badge badge-emerald">AES-256-GCM INDIVIDUAL VAULT + MFA</span>
+          <span id="authSecurityBadge" class="badge badge-emerald">AES-256-GCM INDIVIDUAL VAULT + MFA</span>
           <div class="row-wrap">
             <a id="authPublicPortalLink" class="btn btn-sm" href="/report">Public Lost &amp; Found Portal</a>
-            <button id="authCancelLocalBtn" class="btn btn-sm hidden" type="button">Back to Local Mode</button>
+            <button id="authCancelLocalBtn" class="btn btn-sm hidden" type="button">Back to Demo / Local</button>
           </div>
         </div>
         <h1 class="panel-title" style="font-size: 1.32rem;">EchoTrace Private Vault Access</h1>
-        <p class="panel-sub">Multi-tenant recovery vaults encrypted per user and protected by mandatory multi-factor authentication (TOTP).</p>
+        <p id="authSubtitleText" class="panel-sub">Sign in with Google or your EchoTrace account to manage protected devices and recovery vaults.</p>
       </div>
 
       <div id="authFirstRunNotice" class="alert-banner alert-info hidden" style="font-size: 0.82rem;">
-        No accounts registered yet. Sign up below to provision your private tenant workspace, individual encrypted vault, and TOTP MFA keys.
+        No accounts registered yet. Continue with Google or sign up below to initialize your private recovery vault.
+      </div>
+
+      <div id="authErrorBox" class="alert-banner alert-sos hidden" role="alert"></div>
+
+      <div id="authGoogleSection" class="stack-sm">
+        <div id="authGoogleGisSlot" class="google-gis-slot hidden"></div>
+        <button id="authGoogleBtn" class="btn btn-google" type="button">
+          <svg class="google-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.11A11.99 11.99 0 0 0 12 24z"/>
+            <path fill="#FBBC05" d="M5.28 14.3A7.2 7.2 0 0 1 4.9 12c0-.8.14-1.57.38-2.3V6.59H1.28A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.28 5.41l4-3.11z"/>
+            <path fill="#EA4335" d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0 7.31 0 3.25 2.69 1.28 6.59l4 3.11C6.23 6.86 8.88 4.75 12 4.75z"/>
+          </svg>
+          <span id="authGoogleBtnLabel">Continue with Google</span>
+        </button>
+
+        <div id="authGoogleSetupBox" class="auth-helper-box stack-sm hidden">
+          <div id="authGoogleSetupHint" class="panel-sub" style="font-size: 0.78rem;"></div>
+          <div id="authGoogleClientConfigRow" class="stack-sm">
+            <label class="field-label" for="authGoogleClientIdInput">Google OAuth Web Client ID</label>
+            <div class="row-wrap">
+              <input id="authGoogleClientIdInput" class="input" type="text" placeholder="123456789-abc.apps.googleusercontent.com" style="flex: 1; min-width: 180px;" />
+              <button id="authSaveGoogleClientBtn" class="btn btn-primary btn-sm" type="button">Save &amp; Use Google</button>
+            </div>
+          </div>
+          <form id="authGooglePreviewForm" class="stack-sm hidden">
+            <div class="field-label" style="margin-bottom: 0;">Or use Local Google Preview Account (Static Browser Mode)</div>
+            <div class="grid-2">
+              <input id="authGooglePreviewEmail" class="input" type="email" placeholder="you@gmail.com" required maxlength="120" />
+              <input id="authGooglePreviewName" class="input" type="text" placeholder="Display Name" maxlength="60" />
+            </div>
+            <button id="authGooglePreviewSubmitBtn" class="btn btn-emerald btn-sm" type="submit">Continue as Google Preview User</button>
+          </form>
+        </div>
+
+        <div id="authOrDivider" class="auth-divider"><span>or use email / username</span></div>
       </div>
 
       <div id="authSwitchTabs" class="auth-switch" role="tablist" aria-label="Authentication mode">
         <button id="authTabLoginBtn" class="tab-btn active" type="button" role="tab" aria-selected="true">Sign In</button>
         <button id="authTabRegisterBtn" class="tab-btn" type="button" role="tab" aria-selected="false">Sign Up</button>
       </div>
-
-      <div id="authErrorBox" class="alert-banner alert-sos hidden" role="alert"></div>
 
       <form id="authLoginForm" class="stack-sm">
         <div>
@@ -86,7 +122,7 @@
             <button class="btn btn-sm password-toggle-btn" data-toggle-target="authLoginPassword" type="button">Show</button>
           </div>
         </div>
-        <button id="authLoginSubmitBtn" class="btn btn-primary" type="submit">Continue to MFA Challenge</button>
+        <button id="authLoginSubmitBtn" class="btn btn-primary" type="submit">Sign In</button>
         <div class="auth-footer-hint">
           New to EchoTrace?
           <button id="switchToRegisterBtn" class="auth-inline-link" type="button">Create an account</button>
@@ -123,7 +159,11 @@
             <button class="btn btn-sm password-toggle-btn" data-toggle-target="authRegConfirm" type="button">Show</button>
           </div>
         </div>
-        <button id="authRegisterSubmitBtn" class="btn btn-emerald" type="submit">Create Vault &amp; Provision MFA</button>
+        <label id="authRegMfaRow" class="auth-mfa-optin">
+          <input id="authRegEnableMfaCheckbox" type="checkbox" />
+          <span>Set up TOTP Two-Factor Authentication during sign-up (optional)</span>
+        </label>
+        <button id="authRegisterSubmitBtn" class="btn btn-emerald" type="submit">Create Account</button>
         <div class="auth-footer-hint">
           Already have an account?
           <button id="switchToLoginBtn" class="auth-inline-link" type="button">Sign in instead</button>
@@ -155,9 +195,25 @@
           </div>
           <div class="row-wrap">
             <button id="authMfaSubmitBtn" class="btn btn-emerald" type="submit" style="flex: 1;">Verify MFA &amp; Unlock Vault</button>
+            <button id="authMfaSkipBtn" class="btn btn-sm hidden" type="button">Skip for now</button>
             <button id="authMfaBackBtn" class="btn btn-sm" type="button">Cancel</button>
           </div>
         </form>
+      </div>
+
+      <div id="authExtraActions" class="auth-extra-actions stack-sm">
+        <button id="authTryDemoBtn" class="btn btn-sm hidden" type="button" style="width: 100%;">Try Static Demo (No Account)</button>
+        <div class="auth-footer-hint">
+          <button id="authToggleServerBtn" class="auth-inline-link" type="button">Server &amp; OAuth Connection Settings</button>
+        </div>
+        <div id="authServerBox" class="auth-helper-box stack-sm hidden">
+          <label class="field-label" for="authServerUrlInput">Live EchoTrace Server URL (optional)</label>
+          <div class="row-wrap">
+            <input id="authServerUrlInput" class="input" type="url" placeholder="https://your-echotrace-server.example.com" style="flex: 1; min-width: 180px;" />
+            <button id="authApplyServerBtn" class="btn btn-primary btn-sm" type="button">Connect</button>
+            <button id="authUseStaticBtn" class="btn btn-sm hidden" type="button">Use Static</button>
+          </div>
+        </div>
       </div>
     </div>
   </section>

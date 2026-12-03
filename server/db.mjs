@@ -175,6 +175,8 @@ export class VaultDatabase {
     this.applyMigrationV2();
     this.applyMigrationV3();
     this.applyMigrationV4();
+    this.applyMigrationV5();
+    this.applyMigrationV6();
     this.closed = false;
   }
 
@@ -336,6 +338,29 @@ export class VaultDatabase {
     }
 
     this.recordMigration(4);
+  }
+
+  applyMigrationV5() {
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all();
+    if (!userCols.some((c) => c.name === 'auth_provider')) {
+      this.db.exec("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local';");
+    }
+    if (!userCols.some((c) => c.name === 'google_sub')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT;');
+    }
+    if (!userCols.some((c) => c.name === 'avatar_url')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN avatar_url TEXT;');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub_unique ON users(google_sub) WHERE google_sub IS NOT NULL;');
+    this.recordMigration(5);
+  }
+
+  applyMigrationV6() {
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all();
+    if (!userCols.some((c) => c.name === 'mfa_opted_out')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN mfa_opted_out INTEGER NOT NULL DEFAULT 0;');
+    }
+    this.recordMigration(6);
   }
 
   recordMigration(version) {

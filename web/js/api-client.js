@@ -3,6 +3,8 @@ import { createStaticBackend } from './static-preview.js';
 
 const API_BASE_STORAGE_KEY = 'echotrace_api_base';
 const SESSION_TOKEN_STORAGE_KEY = 'echotrace_remote_session_token';
+const GOOGLE_CLIENT_ID_STORAGE_KEY = 'echotrace_google_client_id';
+const FIREBASE_AUTH_CONFIG_STORAGE_KEY = 'echotrace_firebase_auth_config';
 const KNOWN_LEAF_PAGES = new Set(['index.html', 'beacon.html', 'found.html', 'watch.html', 'report.html', 'beacon', 'found', 'watch', 'report']);
 const STATIC_HOST_SUFFIXES = ['.github.io', '.pages.dev', '.netlify.app', '.vercel.app', '.gitlab.io', '.surge.sh'];
 let sharedStaticBackend = null;
@@ -75,6 +77,84 @@ export function setRemoteSessionToken(token) {
   } else {
     safeSessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
   }
+}
+
+export function getBuildGoogleClientId() {
+  try {
+    const meta = document.querySelector('meta[name="echotrace-google-client-id"]');
+    return String(meta?.getAttribute('content') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getGoogleClientId() {
+  try {
+    const search = typeof window !== 'undefined' && window.location ? window.location.search : '';
+    const params = new URLSearchParams(search);
+    const paramId = params.get('google_client_id');
+    if (paramId !== null) {
+      const cleaned = paramId.trim();
+      if (cleaned) {
+        safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, cleaned);
+      } else {
+        safeLocalStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
+      }
+      return cleaned;
+    }
+  } catch {
+    // Ignore URL / storage errors.
+  }
+  return String(safeLocalStorage.getItem(GOOGLE_CLIENT_ID_STORAGE_KEY) || '').trim() || getBuildGoogleClientId();
+}
+
+export function setGoogleClientId(clientId) {
+  const cleaned = String(clientId || '').trim();
+  if (cleaned) {
+    safeLocalStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, cleaned);
+  } else {
+    safeLocalStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
+  }
+  return cleaned;
+}
+
+export function getBuildFirebaseAuthConfig() {
+  try {
+    const meta = document.querySelector('meta[name="echotrace-firebase-config"]');
+    const raw = meta?.getAttribute('content');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.projectId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getFirebaseAuthConfig() {
+  try {
+    const raw = safeLocalStorage.getItem(FIREBASE_AUTH_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.projectId) return parsed;
+    }
+  } catch {
+    // Ignore parse errors.
+  }
+  return getBuildFirebaseAuthConfig();
+}
+
+export function setFirebaseAuthConfig(config) {
+  if (config && config.projectId) {
+    const cleaned = {
+      projectId: String(config.projectId).trim(),
+      apiKey: config.apiKey ? String(config.apiKey).trim() : '',
+      authDomain: config.authDomain ? String(config.authDomain).trim() : `${String(config.projectId).trim()}.firebaseapp.com`
+    };
+    safeLocalStorage.setItem(FIREBASE_AUTH_CONFIG_STORAGE_KEY, JSON.stringify(cleaned));
+    return cleaned;
+  }
+  safeLocalStorage.removeItem(FIREBASE_AUTH_CONFIG_STORAGE_KEY);
+  return null;
 }
 
 export function isStaticHostingMode() {

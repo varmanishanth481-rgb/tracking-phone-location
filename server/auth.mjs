@@ -119,4 +119,241 @@ export function clearSessionCookie() {
   return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
 }
 
+const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const FIREBASE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const EMAIL_PATTERN = /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/;
+
+export class GoogleTokenError extends Error {
+  constructor(message, code = 'INVALID_GOOGLE_TOKEN', statusCode = 401) {
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+function parseMaxAgeSeconds(cacheControl, fallbackSec = 300) {
+  if (typeof cacheControl !== 'string') return fallbackSec;
+  const match = cacheControl.match(/max-age=(\d+)/i);
+  if (!match) return fallbackSec;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 3600) : fallbackSec;
+}
+
+function decodeJwtPart(segment, label) {
+  try {
+    return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
+  } catch {
+    throw new GoogleTokenError(`Malformed Google ID token ${label}.`);
+  }
+}
+
+function sanitizeAvatarUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 500) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeGoogleDisplayName(rawName) {
+  if (typeof rawName !== 'string') return null;
+  const cleaned = rawName
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+  return cleaned || null;
+}
+
+/**
+ * Creates a cached, zero-dependency RS256 verifier for Google OAuth (GIS / Credential Manager)
+ * and Firebase Auth ID tokens using Node's native crypto module.
+ */
+export function createGoogleTokenVerifier({
+  googleClientIds = [],
+  firebaseProjectId = '',
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const allowedClients = Array.isArray(googleClientIds)
+    ? googleClientIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+  const cleanFirebaseProject = String(firebaseProjectId || '').trim();
+
+  const certCaches = {
+    googleJwks: { keysByKid: new Map(), fetchedAtMs: 0, expiresAtMs: 0 },
+    firebaseX509: { keysByKid: new Map(), fetchedAtMs: 0, expiresAtMs: 0 }
+  };
+
+  async function loadKeyMap(cacheKey, url, extractKeys, forceRefresh = false) {
+    const cache = certCaches[cacheKey];
+    const nowMs = Date.now();
+    if (!forceRefresh && cache.expiresAtMs > nowMs && cache.keysByKid.size > 0) {
+      return cache.keysByKid;
+    }
+    const res = await fetchImpl(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      throw new GoogleTokenError('Unable to fetch Google verification certificates.', 'GOOGLE_CERTS_UNAVAILABLE', 503);
+    }
+    const json = await res.json();
+    const keysByKid = extractKeys(json);
+    const maxAgeSec = parseMaxAgeSeconds(res.headers?.get?.('cache-control'), 300);
+    cache.keysByKid = keysByKid;
+    cache.fetchedAtMs = nowMs;
+    cache.expiresAtMs = nowMs + maxAgeSec * 1000;
+    return keysByKid;
+  }
+
+  async function resolvePublicKey(cacheKey, url, extractKeys, kid) {
+    let keyMap = await loadKeyMap(cacheKey, url, extractKeys, false);
+    if (keyMap.has(kid)) {
+      return keyMap.get(kid);
+    }
+    if (Date.now() - certCaches[cacheKey].fetchedAtMs > 10_000) {
+      keyMap = await loadKeyMap(cacheKey, url, extractKeys, true);
+      if (keyMap.has(kid)) {
+        return keyMap.get(kid);
+      }
+    }
+    throw new GoogleTokenError('Google ID token signing key could not be verified.');
+  }
+
+  return async function verifyGoogleIdToken(idToken, { nowSec = Math.floor(Date.now() / 1000) } = {}) {
+    if (allowedClients.length === 0 && !cleanFirebaseProject) {
+      throw new GoogleTokenError(
+        'Google Sign-In is not configured on this server (set GOOGLE_CLIENT_ID or FIREBASE_PROJECT_ID).',
+        'GOOGLE_AUTH_NOT_CONFIGURED',
+        503
+      );
+    }
+    if (typeof idToken !== 'string') {
+      throw new GoogleTokenError('Google ID token is required.');
+    }
+    const parts = idToken.trim().split('.');
+    if (parts.length !== 3 || parts.some((p) => !p)) {
+      throw new GoogleTokenError('Malformed Google ID token.');
+    }
+
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = decodeJwtPart(headerB64, 'header');
+    const payload = decodeJwtPart(payloadB64, 'payload');
+
+    if (header?.alg !== 'RS256' || typeof header?.kid !== 'string' || !header.kid) {
+      throw new GoogleTokenError('Unsupported Google ID token signature algorithm.');
+    }
+
+    const iss = typeof payload?.iss === 'string' ? payload.iss : '';
+    const isGoogleIssuer = iss === 'https://accounts.google.com' || iss === 'accounts.google.com';
+    const expectedFirebaseIss = cleanFirebaseProject ? `https://securetoken.google.com/${cleanFirebaseProject}` : '';
+    const isFirebaseIssuer = Boolean(cleanFirebaseProject && iss === expectedFirebaseIss);
+
+    if (!isGoogleIssuer && !isFirebaseIssuer) {
+      throw new GoogleTokenError('Google ID token issuer is not authorized.');
+    }
+
+    const audList = Array.isArray(payload?.aud) ? payload.aud : [payload?.aud];
+    if (isGoogleIssuer) {
+      if (allowedClients.length === 0) {
+        throw new GoogleTokenError(
+          'Server is missing GOOGLE_CLIENT_ID for Google OAuth ID token verification.',
+          'GOOGLE_AUTH_NOT_CONFIGURED',
+          503
+        );
+      }
+      if (!audList.some((aud) => typeof aud === 'string' && allowedClients.includes(aud))) {
+        throw new GoogleTokenError('Google ID token audience does not match GOOGLE_CLIENT_ID.');
+      }
+    } else {
+      if (!audList.includes(cleanFirebaseProject)) {
+        throw new GoogleTokenError('Firebase ID token audience does not match FIREBASE_PROJECT_ID.');
+      }
+      if (typeof payload?.auth_time !== 'number' || payload.auth_time > nowSec + 60) {
+        throw new GoogleTokenError('Firebase ID token auth_time is invalid.');
+      }
+      const fbSignInProvider = payload?.firebase?.sign_in_provider;
+      const fbGoogleIdentities = payload?.firebase?.identities?.['google.com'];
+      if (fbSignInProvider !== 'google.com' && !(Array.isArray(fbGoogleIdentities) && fbGoogleIdentities.length > 0)) {
+        throw new GoogleTokenError('Firebase ID token did not authenticate via Google Sign-In.');
+      }
+    }
+
+    if (typeof payload?.exp !== 'number' || payload.exp <= nowSec - 60) {
+      throw new GoogleTokenError('Google ID token has expired.');
+    }
+    if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 60) {
+      throw new GoogleTokenError('Google ID token issued-at timestamp is invalid.');
+    }
+
+    const publicKey = isGoogleIssuer
+      ? await resolvePublicKey(
+          'googleJwks',
+          GOOGLE_JWKS_URL,
+          (json) => {
+            const map = new Map();
+            for (const jwk of json?.keys || []) {
+              if (jwk?.kid && jwk?.kty === 'RSA') {
+                map.set(jwk.kid, crypto.createPublicKey({ key: jwk, format: 'jwk' }));
+              }
+            }
+            return map;
+          },
+          header.kid
+        )
+      : await resolvePublicKey(
+          'firebaseX509',
+          FIREBASE_CERTS_URL,
+          (json) => {
+            const map = new Map();
+            for (const [kid, pem] of Object.entries(json || {})) {
+              if (typeof pem === 'string' && pem.includes('BEGIN CERTIFICATE')) {
+                map.set(kid, crypto.createPublicKey(pem));
+              }
+            }
+            return map;
+          },
+          header.kid
+        );
+
+    const signatureOk = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+      publicKey,
+      Buffer.from(sigB64, 'base64url')
+    );
+    if (!signatureOk) {
+      throw new GoogleTokenError('Google ID token signature verification failed.');
+    }
+
+    const sub = typeof payload?.sub === 'string' ? payload.sub.trim() : '';
+    const email = typeof payload?.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const emailVerified = payload?.email_verified === true || payload?.email_verified === 'true';
+
+    if (!sub || sub.length > 128) {
+      throw new GoogleTokenError('Google ID token missing subject identifier.');
+    }
+    if (!email || !EMAIL_PATTERN.test(email)) {
+      throw new GoogleTokenError('Google account did not provide a valid email address.');
+    }
+    if (!emailVerified) {
+      throw new GoogleTokenError('Google account email must be verified.');
+    }
+
+    return {
+      provider: isFirebaseIssuer ? 'firebase-google' : 'google',
+      sub,
+      email,
+      emailVerified: true,
+      displayName: sanitizeGoogleDisplayName(payload?.name),
+      avatarUrl: sanitizeAvatarUrl(payload?.picture),
+      providerMfaVerified: Boolean(
+        payload?.firebase?.sign_in_second_factor ||
+          (Array.isArray(payload?.amr) && payload.amr.some((m) => ['mfa', 'otp', 'hwk', 'swk'].includes(m)))
+      )
+    };
+  };
+}
+
 export { SESSION_COOKIE_NAME };

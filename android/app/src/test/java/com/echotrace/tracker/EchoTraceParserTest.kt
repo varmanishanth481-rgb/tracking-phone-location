@@ -4,6 +4,7 @@ import com.echotrace.tracker.data.EchoTracePreferences
 import com.echotrace.tracker.network.EchoTraceApiClient
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -103,13 +104,26 @@ class EchoTraceParserTest {
               "authenticated": true,
               "mode": "bearer-session",
               "requireAuth": true,
+              "requireMfa": true,
+              "mfaVerified": true,
+              "mfaOptedOut": true,
               "hasRegisteredUsers": true,
+              "authProviders": {
+                "local": true,
+                "googleEnabled": true,
+                "googleClientId": "12345.apps.googleusercontent.com",
+                "firebaseProjectId": "echotrace-demo"
+              },
               "user": {
                 "id": "usr_123",
                 "username": "alex@example.com",
                 "email": "alex@example.com",
                 "displayName": "Alex Mercer",
                 "role": "owner",
+                "authProvider": "google",
+                "avatarUrl": "https://lh3.googleusercontent.com/a/default-user",
+                "mfaEnabled": false,
+                "mfaOptedOut": true,
                 "createdAt": "2026-12-02T14:00:00.000Z"
               }
             }
@@ -119,11 +133,38 @@ class EchoTraceParserTest {
         assertTrue(authMe.authenticated)
         assertEquals("bearer-session", authMe.mode)
         assertTrue(authMe.requireAuth)
+        assertTrue(authMe.requireMfa)
+        assertTrue(authMe.mfaVerified)
+        assertTrue(authMe.mfaOptedOut)
         assertTrue(authMe.hasRegisteredUsers)
+        assertTrue(authMe.authProviders.local)
+        assertTrue(authMe.authProviders.googleEnabled)
+        assertEquals("12345.apps.googleusercontent.com", authMe.authProviders.googleClientId)
+        assertEquals("echotrace-demo", authMe.authProviders.firebaseProjectId)
         assertNotNull(authMe.user)
         val parsedUser = authMe.user!!
         assertEquals("usr_123", parsedUser.id)
         assertEquals("alex@example.com", parsedUser.email)
         assertEquals("Alex Mercer", parsedUser.displayName)
+        assertEquals("google", parsedUser.authProvider)
+        assertEquals("https://lh3.googleusercontent.com/a/default-user", parsedUser.avatarUrl)
+        assertFalse(parsedUser.mfaEnabled)
+        assertTrue(parsedUser.mfaOptedOut)
+    }
+
+    @Test
+    fun parsesAuthMeDefaultsWhenAuthProvidersAbsent() {
+        val raw = """
+            {
+              "authenticated": false,
+              "requireAuth": true,
+              "hasRegisteredUsers": false
+            }
+        """.trimIndent()
+        val authMe = EchoTraceApiClient.parseAuthMe(JSONObject(raw))
+        assertFalse(authMe.authenticated)
+        assertFalse(authMe.mfaOptedOut)
+        assertFalse(authMe.authProviders.googleEnabled)
+        assertEquals(null, authMe.authProviders.googleClientId)
     }
 }

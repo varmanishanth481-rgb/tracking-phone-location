@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  GoogleTokenError,
   SESSION_COOKIE_NAME,
   SessionSigner,
   clearSessionCookie,
+  createGoogleTokenVerifier,
   formatSessionCookie,
   parseCookies
 } from './auth.mjs';
@@ -39,10 +41,11 @@ const MAX_BODY_BYTES = 256 * 1024; // Accommodates up to 50-point batch telemetr
 
 const CSP_POLICY = [
   "default-src 'self'",
-  "script-src 'self' https://unpkg.com",
-  "style-src 'self' 'unsafe-inline' https://unpkg.com",
-  "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com https://unpkg.com",
-  "connect-src 'self' ws: wss: https://firestore.googleapis.com",
+  "script-src 'self' https://unpkg.com https://accounts.google.com https://apis.google.com https://www.gstatic.com",
+  "style-src 'self' 'unsafe-inline' https://unpkg.com https://accounts.google.com",
+  "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com https://unpkg.com https://lh3.googleusercontent.com",
+  "connect-src 'self' ws: wss: https://firestore.googleapis.com https://accounts.google.com https://oauth2.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com",
+  "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com",
   "frame-ancestors 'self'",
   "base-uri 'self'"
 ].join('; ');
@@ -103,7 +106,7 @@ function sendJson(req, res, statusCode, data, extraHeaders = {}) {
 }
 
 function sendError(req, res, err) {
-  if (err instanceof StoreError) {
+  if (err instanceof StoreError || err instanceof GoogleTokenError) {
     return sendJson(req, res, err.statusCode, { error: err.message, code: err.code });
   }
   return sendJson(req, res, 500, { error: 'Internal server error.', code: 'INTERNAL_ERROR' });
@@ -188,6 +191,10 @@ function resolveDeviceAction(method, pathname) {
   return 'write';
 }
 
+function isUserMfaBypassed(user) {
+  return Boolean(user?.mfaOptedOut && !user?.mfaEnabled);
+}
+
 function buildOwnerSessionClaims(user, { mfaVerified = false } = {}) {
   return {
     kind: 'owner_session',
@@ -247,10 +254,6 @@ function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requir
       continue;
     }
     if (claims?.kind === 'owner_session' && claims?.user?.id) {
-      if (requireMfa && claims.mfaVerified !== true) {
-        sawPreMfaToken = true;
-        continue;
-      }
       const requestedTenantId = claims.tenantId || claims.user.tenantId || null;
       const user = store ? store.getUserById(claims.user.id, requestedTenantId) : claims.user;
       if (user) {
@@ -266,6 +269,11 @@ function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requir
             role: null,
             user: null
           };
+        }
+        const userOptedOut = isUserMfaBypassed(user);
+        if (requireMfa && claims.mfaVerified !== true && !userOptedOut) {
+          sawPreMfaToken = true;
+          continue;
         }
         return {
           authorized: true,
@@ -338,13 +346,13 @@ function resolveStreamSession(req, url, opts) {
   if (typeof streamToken === 'string' && streamToken) {
     const claims = opts.sessionSigner.verify(streamToken);
     if (claims?.kind === 'owner_stream') {
-      if (opts.requireMfa && claims.ownerUid && claims.mfaVerified !== true) {
-        return { authorized: false, mfaRequired: true, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
-      }
       if (claims.ownerUid) {
         const user = opts.store ? opts.store.getUserById(claims.ownerUid, claims.tenantId || null) : claims.user;
         if (!user || (claims.tenantId && user.tenantId !== claims.tenantId)) {
           return { authorized: false, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
+        }
+        if (opts.requireMfa && claims.mfaVerified !== true && !isUserMfaBypassed(user)) {
+          return { authorized: false, mfaRequired: true, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
         }
         return {
           authorized: true,
@@ -439,6 +447,11 @@ export function createAppServer({
   sessionSecret = '',
   requireAuth = true,
   requireMfa = true,
+  googleClientIds = [],
+  firebaseProjectId = '',
+  firebaseConfig = null,
+  googleTrustsMfa = false,
+  googleTokenVerifier = null,
   geocodeOptions = {},
   watchdogIntervalMs = 30_000,
   enableWatchdog = true,
@@ -446,6 +459,16 @@ export function createAppServer({
   corsOrigins = [],
   metrics = new ServerMetrics()
 } = {}) {
+  const cleanGoogleClientIds = Array.isArray(googleClientIds)
+    ? googleClientIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+  const cleanFirebaseProjectId = String(firebaseProjectId || firebaseConfig?.projectId || '').trim();
+  const verifyGoogleToken =
+    googleTokenVerifier ||
+    createGoogleTokenVerifier({
+      googleClientIds: cleanGoogleClientIds,
+      firebaseProjectId: cleanFirebaseProjectId
+    });
   const sseClients = new Set();
   const finderLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 20 });
   const pingLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 120 });
@@ -655,6 +678,71 @@ export function createAppServer({
       }
 
       /* ---------- Multi-User Auth & MFA Endpoints ---------- */
+      const respondAuthOutcome = (
+        user,
+        { statusCode = 200, isNewUser = false, mfaSetup = null, mfaSatisfiedByProvider = false, provider = 'local' } = {}
+      ) => {
+        const userOptedOut = isUserMfaBypassed(user);
+        if (!requireMfa || mfaSatisfiedByProvider || userOptedOut) {
+          const mfaVerifiedClaim = Boolean(mfaSatisfiedByProvider);
+          const sessionToken = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: mfaVerifiedClaim }));
+          return sendJson(
+            req,
+            res,
+            statusCode,
+            {
+              authenticated: true,
+              mfaRequired: false,
+              mfaVerified: mfaVerifiedClaim,
+              mfaSkipped: userOptedOut && !mfaSatisfiedByProvider,
+              isNewUser,
+              provider,
+              user,
+              tenants: store.listUserTenants(user.id),
+              ...(mfaSetup ? { mfaSetup } : {}),
+              sessionToken
+            },
+            {
+              'Set-Cookie': formatSessionCookie(sessionToken, 12 * 3600, isSecureRequest(req), {
+                crossSite: isCrossOriginRequest(req)
+              })
+            }
+          );
+        }
+
+        const enrollRequired = isNewUser || !user.mfaEnabled;
+        const mfaToken = sessionSigner.sign(
+          {
+            kind: 'mfa_challenge',
+            purpose: enrollRequired ? 'enroll' : 'login',
+            userId: user.id,
+            tenantId: user.tenantId
+          },
+          enrollRequired ? 600 : 300
+        );
+        return sendJson(req, res, statusCode, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: enrollRequired,
+          isNewUser,
+          provider,
+          mfaToken,
+          user: {
+            id: user.id,
+            username: user.username,
+            email: user.email || null,
+            displayName: user.displayName,
+            tenantId: user.tenantId,
+            tenantName: user.tenantName,
+            role: user.role,
+            authProvider: user.authProvider || 'local',
+            avatarUrl: user.avatarUrl || null,
+            mfaEnabled: user.mfaEnabled,
+            mfaOptedOut: Boolean(user.mfaOptedOut)
+          },
+          ...(mfaSetup ? { mfaSetup } : {})
+        });
+      };
+
       if (method === 'POST' && pathname === '/api/auth/register') {
         const limit = authLimiter.check(`reg:${clientIp}`);
         if (!limit.allowed) {
@@ -663,34 +751,7 @@ export function createAppServer({
         const body = await readJsonBody(req);
         const registered = await store.registerOwnerUser(body);
         const { mfaSetup, ...user } = registered;
-
-        if (!requireMfa) {
-          const token = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: false }));
-          return sendJson(
-            req,
-            res,
-            201,
-            { user, mfaRequired: false, mfaSetup, sessionToken: token },
-            { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
-          );
-        }
-
-        const mfaToken = sessionSigner.sign(
-          {
-            kind: 'mfa_challenge',
-            purpose: 'enroll',
-            userId: user.id,
-            tenantId: user.tenantId
-          },
-          600
-        );
-        return sendJson(req, res, 201, {
-          mfaRequired: true,
-          mfaEnrollmentRequired: true,
-          mfaToken,
-          user,
-          mfaSetup
-        });
+        return respondAuthOutcome(user, { statusCode: 201, isNewUser: true, mfaSetup, provider: 'local' });
       }
 
       if (method === 'POST' && pathname === '/api/auth/login') {
@@ -703,39 +764,33 @@ export function createAppServer({
         if (!user) {
           return sendJson(req, res, 401, { error: 'Invalid username/email or password.', code: 'INVALID_CREDENTIALS' });
         }
-        if (!requireMfa) {
-          const token = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: false }));
-          return sendJson(
-            req,
-            res,
-            200,
-            { user, mfaRequired: false, sessionToken: token },
-            { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
-          );
-        }
+        return respondAuthOutcome(user, { statusCode: 200, isNewUser: false, provider: user.authProvider || 'local' });
+      }
 
-        const mfaToken = sessionSigner.sign(
-          {
-            kind: 'mfa_challenge',
-            purpose: 'login',
-            userId: user.id,
-            tenantId: user.tenantId
-          },
-          300
-        );
-        return sendJson(req, res, 200, {
-          mfaRequired: true,
-          mfaEnrollmentRequired: !user.mfaEnabled,
-          mfaToken,
-          user: {
-            id: user.id,
-            username: user.username,
-            displayName: user.displayName,
-            tenantId: user.tenantId,
-            tenantName: user.tenantName,
-            role: user.role,
-            mfaEnabled: user.mfaEnabled
-          }
+      if (method === 'POST' && pathname === '/api/auth/google') {
+        const limit = authLimiter.check(`google:${clientIp}`);
+        if (!limit.allowed) {
+          return sendJson(req, res, 429, { error: 'Too many Google sign-in attempts.', code: 'RATE_LIMITED' });
+        }
+        const body = await readJsonBody(req);
+        const rawToken = body?.idToken || body?.credential || '';
+        const identity = await verifyGoogleToken(rawToken);
+        const { user, isNewUser, mfaSetup } = await store.authenticateGoogleUser({
+          sub: identity.sub,
+          email: identity.email,
+          emailVerified: identity.emailVerified,
+          displayName: identity.displayName,
+          avatarUrl: identity.avatarUrl,
+          tenantName: body?.tenantName,
+          skipMfa: body?.skipMfa,
+          enableMfa: body?.enableMfa
+        });
+        return respondAuthOutcome(user, {
+          statusCode: isNewUser ? 201 : 200,
+          isNewUser,
+          mfaSetup,
+          mfaSatisfiedByProvider: Boolean(googleTrustsMfa || identity.providerMfaVerified),
+          provider: identity.provider
         });
       }
 
@@ -770,6 +825,7 @@ export function createAppServer({
           200,
           {
             authenticated: true,
+            mfaRequired: false,
             mfaVerified: true,
             method: verification.method,
             remainingBackupCodes: verification.remainingBackupCodes ?? null,
@@ -785,9 +841,73 @@ export function createAppServer({
         );
       }
 
+      if (method === 'POST' && pathname === '/api/auth/mfa/skip') {
+        const limit = authLimiter.check(`mfa-skip:${clientIp}`);
+        if (!limit.allowed) {
+          return sendJson(req, res, 429, { error: 'Too many MFA skip attempts.', code: 'RATE_LIMITED' });
+        }
+        const body = await readJsonBody(req);
+        const claims = sessionSigner.verify(body?.mfaToken);
+        if (!claims || claims.kind !== 'mfa_challenge' || claims.purpose !== 'enroll' || !claims.userId) {
+          return sendJson(req, res, 403, {
+            error: 'MFA setup can only be skipped during initial sign-up enrollment.',
+            code: 'INVALID_MFA_SKIP_TOKEN'
+          });
+        }
+
+        const updatedUser = store.skipUserMfaEnrollment(claims.userId);
+        const user = store.getUserById(updatedUser.id, claims.tenantId || null);
+        const sessionToken = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: false }));
+        return sendJson(
+          req,
+          res,
+          200,
+          {
+            authenticated: true,
+            mfaRequired: false,
+            mfaVerified: false,
+            mfaSkipped: true,
+            user,
+            tenants: store.listUserTenants(user.id),
+            sessionToken
+          },
+          {
+            'Set-Cookie': formatSessionCookie(sessionToken, 12 * 3600, isSecureRequest(req), {
+              crossSite: isCrossOriginRequest(req)
+            })
+          }
+        );
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/mfa/enroll') {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount) {
+          return sendJson(req, res, 403, {
+            error: 'Authenticated user session required to enroll TOTP MFA.',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
+          });
+        }
+        const mfaSetup = await store.prepareUserMfaEnrollment(auth.ownerUid);
+        const mfaToken = sessionSigner.sign(
+          {
+            kind: 'mfa_challenge',
+            purpose: 'opt_in',
+            userId: auth.ownerUid,
+            tenantId: auth.tenantId
+          },
+          600
+        );
+        return sendJson(req, res, 200, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: true,
+          mfaToken,
+          mfaSetup
+        });
+      }
+
       if (method === 'POST' && pathname === '/api/auth/switch-tenant') {
         const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
-        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified && !isUserMfaBypassed(auth.user))) {
           return sendJson(req, res, 403, {
             error: auth.mfaRequired ? 'MFA verification required.' : 'Authenticated user account required.',
             code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
@@ -819,13 +939,16 @@ export function createAppServer({
 
       if (method === 'GET' && pathname === '/api/auth/mfa/status') {
         const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
-        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified && !isUserMfaBypassed(auth.user))) {
           return sendJson(req, res, 403, {
-            error: 'MFA-verified user session required.',
+            error: 'Authenticated user session required.',
             code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
           });
         }
-        return sendJson(req, res, 200, store.getMfaStatus(auth.ownerUid));
+        return sendJson(req, res, 200, {
+          ...store.getMfaStatus(auth.ownerUid),
+          requireMfa
+        });
       }
 
       if (method === 'POST' && pathname === '/api/auth/mfa/rotate') {
@@ -852,8 +975,17 @@ export function createAppServer({
           requireAuth,
           requireMfa,
           mfaVerified: auth.mfaVerified,
+          mfaOptedOut: isUserMfaBypassed(auth.user),
           mfaRequired: Boolean(auth.mfaRequired),
           hasRegisteredUsers: store.hasRegisteredUsers(),
+          authProviders: {
+            local: true,
+            googleEnabled: cleanGoogleClientIds.length > 0 || Boolean(cleanFirebaseProjectId) || Boolean(googleTokenVerifier),
+            googleClientId: cleanGoogleClientIds[0] || null,
+            firebaseProjectId: cleanFirebaseProjectId || null,
+            firebaseApiKey: firebaseConfig?.apiKey || null,
+            firebaseAuthDomain: firebaseConfig?.authDomain || null
+          },
           user: auth.user,
           tenants: auth.authorized && auth.ownerUid ? store.listUserTenants(auth.ownerUid) : []
         });
@@ -905,10 +1037,10 @@ export function createAppServer({
         return;
       }
 
-      /* ---------- Individual Personal Data Vault API (Strictly Owner + Verified MFA Only) ---------- */
+      /* ---------- Individual Personal Data Vault API (Owner + Verified MFA or Explicit Opt-Out) ---------- */
       if (pathname === '/api/vault' || pathname.startsWith('/api/vault/')) {
         const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
-        if (!auth.authorized || !auth.isUserAccount || !auth.mfaVerified) {
+        if (!auth.authorized || !auth.isUserAccount || (!auth.mfaVerified && !isUserMfaBypassed(auth.user))) {
           return sendJson(req, res, 403, {
             error: 'Individual personal vault access requires standard user sign-up and verified multi-factor authentication.',
             code: 'MFA_REQUIRED'
@@ -940,7 +1072,7 @@ export function createAppServer({
       /* ---------- Multi-Tenant & RBAC Workspace API ---------- */
       if (pathname === '/api/tenants' || pathname.startsWith('/api/tenants/')) {
         const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
-        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified && !isUserMfaBypassed(auth.user))) {
           return sendJson(req, res, 403, {
             error: 'Verified user session required for tenant management.',
             code: 'MFA_REQUIRED'

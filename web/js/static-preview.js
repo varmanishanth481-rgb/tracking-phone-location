@@ -93,6 +93,7 @@ function buildSeedDevice() {
 
   return {
     id: 'dev_demo_static_01',
+    uid: 'static-demo',
     name: 'Demo Pixel 9 Pro',
     platform: 'android',
     retentionMode: 'trail_24h',
@@ -227,18 +228,117 @@ function buildExportPayload(device, format) {
   };
 }
 
+const STATIC_EMAIL_RX = /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/;
+const STATIC_HANDLE_RX = /^[a-z0-9._-]{3,40}$/;
+
+function randomHex(len = 16) {
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(Math.ceil(len / 2));
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').slice(0, len);
+  }
+  return Math.random().toString(16).slice(2).padEnd(len, '0').slice(0, len);
+}
+
+async function sha256HexWithFallback(text) {
+  const raw = String(text || '');
+  if (globalThis.crypto?.subtle && typeof TextEncoder === 'function') {
+    try {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      // Fallback below if subtle digest is unavailable.
+    }
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+async function hashStaticPassword(password, salt = randomHex(16)) {
+  const digest = await sha256HexWithFallback(`${salt}:${password}`);
+  return `sha256$${salt}$${digest}`;
+}
+
+async function verifyStaticPassword(password, storedHash) {
+  if (typeof storedHash !== 'string' || !storedHash.startsWith('sha256$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const candidate = await hashStaticPassword(password, parts[1]);
+  return candidate === storedHash;
+}
+
+function decodeJwtPayload(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    let jsonStr = '';
+    if (typeof atob === 'function') {
+      const bin = atob(padded);
+      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      jsonStr = typeof TextDecoder === 'function' ? new TextDecoder().decode(bytes) : bin;
+    } else if (typeof Buffer === 'function') {
+      jsonStr = Buffer.from(padded, 'base64').toString('utf8');
+    } else {
+      return null;
+    }
+    return JSON.parse(jsonStr);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeStaticUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email || null,
+    displayName: user.displayName || null,
+    role: 'tenant_admin',
+    tenantId: user.tenantId,
+    tenantName: user.tenantName,
+    authProvider: user.authProvider || 'local',
+    avatarUrl: user.avatarUrl || null,
+    mfaEnabled: false,
+    createdAt: user.createdAt
+  };
+}
+
 export function createStaticBackend({ storage = createSafeStorage('localStorage') } = {}) {
   const loadState = () => {
     try {
       const raw = storage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed?.devices)) return parsed;
+        if (Array.isArray(parsed?.devices)) {
+          return {
+            devices: parsed.devices,
+            users: Array.isArray(parsed.users) ? parsed.users : [],
+            activeUserId: typeof parsed.activeUserId === 'string' ? parsed.activeUserId : null,
+            demoSession: Boolean(parsed.demoSession),
+            publicReports: Array.isArray(parsed.publicReports) ? parsed.publicReports : []
+          };
+        }
       }
     } catch {
       // Ignore storage read errors.
     }
-    return { devices: [buildSeedDevice()] };
+    return {
+      devices: [buildSeedDevice()],
+      users: [],
+      activeUserId: null,
+      demoSession: false,
+      publicReports: []
+    };
   };
 
   let state = loadState();
@@ -249,6 +349,53 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     } catch {
       // Ignore storage quota errors.
     }
+  };
+
+  const getActiveUser = () => {
+    if (!state.activeUserId) return null;
+    return state.users.find((u) => u.id === state.activeUserId) || null;
+  };
+
+  const getVisibleDevices = () => {
+    const activeUser = getActiveUser();
+    if (activeUser) {
+      return state.devices.filter((d) => d.uid === activeUser.id);
+    }
+    if (state.demoSession) {
+      return state.devices.filter((d) => !d.uid || d.uid === 'static-demo');
+    }
+    return state.devices;
+  };
+
+  const buildAuthMePayload = () => {
+    const activeUser = getActiveUser();
+    const cleanUser = sanitizeStaticUser(activeUser);
+    return {
+      authenticated: Boolean(cleanUser || state.demoSession),
+      mode: cleanUser ? 'static-account' : state.demoSession ? 'static' : 'static',
+      requireAuth: true,
+      requireMfa: false,
+      mfaVerified: Boolean(cleanUser),
+      mfaRequired: false,
+      hasRegisteredUsers: state.users.length > 0,
+      authProviders: {
+        local: true,
+        googleEnabled: true,
+        staticPreview: true
+      },
+      user: cleanUser,
+      tenants: cleanUser
+        ? [
+            {
+              tenantId: cleanUser.tenantId,
+              name: cleanUser.tenantName,
+              tier: 'personal',
+              role: 'tenant_admin',
+              deviceCount: state.devices.filter((d) => d.uid === cleanUser.id).length
+            }
+          ]
+        : []
+    };
   };
 
   const findDevice = (id) => {
@@ -286,8 +433,165 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     const headers = options.headers || {};
     const cleanPath = apiPath.split('?')[0];
 
+    /* ---------- Static Mode Auth Endpoints (Browser-Local Vault) ---------- */
+    if (cleanPath === '/api/auth/me' && method === 'GET') {
+      return buildAuthMePayload();
+    }
+
+    if (cleanPath === '/api/auth/demo' && method === 'POST') {
+      state.activeUserId = null;
+      state.demoSession = true;
+      if (!state.devices.some((d) => !d.uid || d.uid === 'static-demo')) {
+        state.devices.unshift(buildSeedDevice());
+      }
+      persist();
+      return buildAuthMePayload();
+    }
+
+    if (cleanPath === '/api/auth/logout' && method === 'POST') {
+      state.activeUserId = null;
+      state.demoSession = false;
+      persist();
+      return { loggedOut: true };
+    }
+
+    if (cleanPath === '/api/auth/register' && method === 'POST') {
+      const cleanId = String(body.username || body.identifier || body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (!cleanId) {
+        throw new Error('Username or email is required.');
+      }
+      if (cleanId.includes('@') ? !STATIC_EMAIL_RX.test(cleanId) : !STATIC_HANDLE_RX.test(cleanId)) {
+        throw new Error('Enter a valid email or 3-40 character username (a-z, 0-9, . _ -).');
+      }
+      if (password.length < 8 || password.length > 256) {
+        throw new Error('Password must be 8-256 characters.');
+      }
+      if (state.users.some((u) => u.username === cleanId || (u.email && u.email === cleanId))) {
+        throw new Error('An account with that username or email already exists.');
+      }
+      const userId = `usr_static_${randomHex(10)}`;
+      const displayName = String(body.displayName || '').trim() || null;
+      const tenantName = String(body.tenantName || '').trim() || `${displayName || cleanId}'s Browser Vault`;
+      const userRecord = {
+        id: userId,
+        username: cleanId,
+        email: cleanId.includes('@') ? cleanId : null,
+        displayName,
+        tenantId: `ten_static_${randomHex(8)}`,
+        tenantName,
+        authProvider: 'local',
+        avatarUrl: null,
+        passwordHash: await hashStaticPassword(password),
+        createdAt: new Date().toISOString()
+      };
+      state.users.push(userRecord);
+      state.activeUserId = userId;
+      state.demoSession = false;
+      persist();
+      const cleanUser = sanitizeStaticUser(userRecord);
+      return {
+        authenticated: true,
+        mfaRequired: false,
+        user: cleanUser,
+        tenants: buildAuthMePayload().tenants
+      };
+    }
+
+    if (cleanPath === '/api/auth/login' && method === 'POST') {
+      const cleanId = String(body.identifier || body.username || body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const found = state.users.find((u) => u.username === cleanId || (u.email && u.email === cleanId));
+      if (!found || !(await verifyStaticPassword(password, found.passwordHash))) {
+        throw new Error('Invalid username/email or password.');
+      }
+      state.activeUserId = found.id;
+      state.demoSession = false;
+      persist();
+      const cleanUser = sanitizeStaticUser(found);
+      return {
+        authenticated: true,
+        mfaRequired: false,
+        user: cleanUser,
+        tenants: buildAuthMePayload().tenants
+      };
+    }
+
+    if (cleanPath === '/api/auth/google' && method === 'POST') {
+      let email = '';
+      let sub = '';
+      let displayName = null;
+      let avatarUrl = null;
+      let provider = 'google';
+
+      const rawToken = body.idToken || body.credential || '';
+      if (rawToken) {
+        const claims = decodeJwtPayload(rawToken);
+        if (!claims || typeof claims.email !== 'string' || !STATIC_EMAIL_RX.test(claims.email.toLowerCase())) {
+          throw new Error('Invalid Google ID token payload.');
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (typeof claims.exp === 'number' && claims.exp <= nowSec - 60) {
+          throw new Error('Google sign-in token expired. Please try again.');
+        }
+        if (claims.email_verified === false || claims.email_verified === 'false') {
+          throw new Error('Google account email must be verified.');
+        }
+        email = claims.email.trim().toLowerCase();
+        sub = String(claims.sub || `g_${email}`).trim();
+        displayName = typeof claims.name === 'string' ? claims.name.trim().slice(0, 60) : null;
+        avatarUrl = typeof claims.picture === 'string' && claims.picture.startsWith('https://') ? claims.picture : null;
+      } else {
+        email = String(body.email || '').trim().toLowerCase();
+        if (!STATIC_EMAIL_RX.test(email)) {
+          throw new Error('Enter a valid Google email address.');
+        }
+        sub = String(body.sub || `preview_google_${email}`).trim();
+        displayName = String(body.displayName || '').trim().slice(0, 60) || email.split('@')[0];
+        provider = 'google-preview';
+      }
+
+      let existing = state.users.find((u) => (u.googleSub && u.googleSub === sub) || u.email === email || u.username === email);
+      let isNewUser = false;
+      if (existing) {
+        existing.googleSub = existing.googleSub || sub;
+        existing.displayName = existing.displayName || displayName;
+        existing.avatarUrl = avatarUrl || existing.avatarUrl || null;
+        existing.authProvider = existing.authProvider || 'google';
+      } else {
+        isNewUser = true;
+        existing = {
+          id: `usr_static_${randomHex(10)}`,
+          username: email,
+          email,
+          displayName: displayName || email.split('@')[0],
+          tenantId: `ten_static_${randomHex(8)}`,
+          tenantName: `${displayName || email.split('@')[0]}'s Private Vault`,
+          authProvider: 'google',
+          googleSub: sub,
+          avatarUrl,
+          passwordHash: 'oauth:google',
+          createdAt: new Date().toISOString()
+        };
+        state.users.push(existing);
+      }
+
+      state.activeUserId = existing.id;
+      state.demoSession = false;
+      persist();
+      const cleanUser = sanitizeStaticUser(existing);
+      return {
+        authenticated: true,
+        mfaRequired: false,
+        isNewUser,
+        provider,
+        user: cleanUser,
+        tenants: buildAuthMePayload().tenants
+      };
+    }
+
     if (cleanPath === '/api/owner/devices' && method === 'GET') {
-      return { devices: state.devices };
+      return { devices: getVisibleDevices() };
     }
 
     if (cleanPath === '/api/owner/network-info' && method === 'GET') {
@@ -295,9 +599,10 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     }
 
     if (cleanPath === '/api/owner/metrics' && method === 'GET') {
-      const totalPts = state.devices.reduce((acc, d) => acc + (d.trail?.length || 0), 0);
-      const totalGf = state.devices.reduce((acc, d) => acc + (d.geofences?.length || 0), 0);
-      const totalShares = state.devices.reduce((acc, d) => acc + (d.emergencyShares?.length || 0), 0);
+      const visible = getVisibleDevices();
+      const totalPts = visible.reduce((acc, d) => acc + (d.trail?.length || 0), 0);
+      const totalGf = visible.reduce((acc, d) => acc + (d.geofences?.length || 0), 0);
+      const totalShares = visible.reduce((acc, d) => acc + (d.emergencyShares?.length || 0), 0);
       return {
         database: {
           engine: typeof storage.isMemoryFallback === 'function' && storage.isMemoryFallback()
@@ -316,6 +621,7 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     if (cleanPath === '/api/owner/devices/demo' && method === 'POST') {
       const demo = buildSeedDevice();
       demo.id = `dev_demo_${Date.now().toString(36)}`;
+      demo.uid = state.activeUserId || 'static-demo';
       state.devices.push(demo);
       persist();
       return { device: demo };
@@ -324,6 +630,7 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
     if (cleanPath === '/api/owner/devices' && method === 'POST') {
       const dev = {
         id: `dev_${Date.now().toString(36)}`,
+        uid: state.activeUserId || 'static-demo',
         name: String(body.name || 'Personal Device').trim(),
         platform: body.platform || 'android',
         retentionMode: body.retentionMode || 'trail_24h',

@@ -38,17 +38,26 @@ jobs:
           BASE_PATH: "${{ steps.pages.outputs.base_path }}"
           ECHOTRACE_VARS_JSON: "${{ toJSON(vars) }}"
         run: |
-          API_BASE_URL="$(node -e '
-            let url = "";
+          node -e '
+            const { execFileSync } = require("child_process");
+            let vars = {};
             try {
-              const vars = JSON.parse(process.env.ECHOTRACE_VARS_JSON || "{}");
-              if (typeof vars?.ECHOTRACE_API_URL === "string") {
-                url = vars.ECHOTRACE_API_URL.trim();
-              }
+              vars = JSON.parse(process.env.ECHOTRACE_VARS_JSON || "{}");
             } catch {}
-            process.stdout.write(url);
-          ')"
-          npm run build -- --out-dir dist --base-path "$BASE_PATH" --api-base "$API_BASE_URL"
+            const getVar = (k) => (typeof vars?.[k] === "string" ? vars[k].trim() : "");
+            const env = {
+              ...process.env,
+              API_BASE_URL: getVar("ECHOTRACE_API_URL"),
+              ECHOTRACE_GOOGLE_CLIENT_ID: getVar("ECHOTRACE_GOOGLE_CLIENT_ID"),
+              ECHOTRACE_FIREBASE_PROJECT_ID: getVar("ECHOTRACE_FIREBASE_PROJECT_ID"),
+              ECHOTRACE_FIREBASE_API_KEY: getVar("ECHOTRACE_FIREBASE_API_KEY"),
+              ECHOTRACE_FIREBASE_AUTH_DOMAIN: getVar("ECHOTRACE_FIREBASE_AUTH_DOMAIN")
+            };
+            execFileSync("npm", ["run", "build", "--", "--out-dir", "dist", "--base-path", process.env.BASE_PATH || ""], {
+              stdio: "inherit",
+              env
+            });
+          '
 
       - name: Upload build output directory as Pages artifact
         uses: actions/upload-pages-artifact@v3

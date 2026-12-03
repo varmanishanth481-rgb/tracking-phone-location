@@ -65,6 +65,13 @@ export function loadConfig(env = process.env) {
   const masterKeySecret = assertNonPlaceholderSecret('ECHOTRACE_VAULT_KEY', env.ECHOTRACE_VAULT_KEY);
   const ownerKey = assertNonPlaceholderSecret('OWNER_KEY', env.OWNER_KEY);
   const sessionSecret = assertNonPlaceholderSecret('SESSION_SECRET', env.SESSION_SECRET);
+  const googleClientIds = String(env.GOOGLE_CLIENT_ID || '')
+    .split(',')
+    .map((s) => assertNonPlaceholderSecret('GOOGLE_CLIENT_ID', s))
+    .filter(Boolean);
+  const firebaseProjectId = assertNonPlaceholderSecret('FIREBASE_PROJECT_ID', env.FIREBASE_PROJECT_ID);
+  const firebaseApiKey = assertNonPlaceholderSecret('FIREBASE_API_KEY', env.FIREBASE_API_KEY);
+  const firebaseAuthDomain = assertNonPlaceholderSecret('FIREBASE_AUTH_DOMAIN', env.FIREBASE_AUTH_DOMAIN);
 
   return {
     port: Number(env.PORT || 4173),
@@ -81,6 +88,16 @@ export function loadConfig(env = process.env) {
     offlineOnlyGeocode: env.OFFLINE_GEOCODE === 'true',
     requireAuth: env.REQUIRE_AUTH !== 'false',
     requireMfa: env.REQUIRE_MFA !== 'false',
+    googleTrustsMfa: env.GOOGLE_TRUSTS_MFA === 'true',
+    googleClientIds,
+    firebaseProjectId,
+    firebaseConfig: firebaseProjectId
+      ? {
+          projectId: firebaseProjectId,
+          apiKey: firebaseApiKey || null,
+          authDomain: firebaseAuthDomain || `${firebaseProjectId}.firebaseapp.com`
+        }
+      : null,
     sessionSecret,
     corsOrigins: String(env.CORS_ORIGINS || '')
       .split(',')

@@ -7,6 +7,7 @@ import com.echotrace.tracker.data.AnomalyInfo
 import com.echotrace.tracker.data.AuditLogEntry
 import com.echotrace.tracker.data.AuditVerificationResult
 import com.echotrace.tracker.data.AuthMeResponse
+import com.echotrace.tracker.data.AuthProvidersInfo
 import com.echotrace.tracker.data.AuthSessionResponse
 import com.echotrace.tracker.data.BufferedPing
 import com.echotrace.tracker.data.DeviceSnapshot
@@ -147,6 +148,8 @@ class EchoTraceApiClient @Inject constructor(
         val json = executeJson(req)
         val token = json.optString("sessionToken")
         val mfaRequired = json.optBoolean("mfaRequired", false)
+        val mfaEnrollmentRequired = json.optBoolean("mfaEnrollmentRequired", false)
+        val mfaSkipped = json.optBoolean("mfaSkipped", false)
         val mfaToken = json.optString("mfaToken").takeIf { it.isNotBlank() && it != "null" }
         val user = parseOwnerUser(json.getJSONObject("user"))
         val mfaObj = json.optJSONObject("mfaSetup")
@@ -166,6 +169,8 @@ class EchoTraceApiClient @Inject constructor(
             user = user,
             sessionToken = token,
             mfaRequired = mfaRequired,
+            mfaEnrollmentRequired = mfaEnrollmentRequired,
+            mfaSkipped = mfaSkipped,
             mfaToken = mfaToken,
             mfaSetup = mfaSetup
         )
@@ -179,6 +184,13 @@ class EchoTraceApiClient @Inject constructor(
         return submitAuthRequest("/api/auth/mfa/verify", payload)
     }
 
+    suspend fun skipMfa(mfaToken: String): AuthSessionResponse {
+        val payload = JSONObject().apply {
+            put("mfaToken", mfaToken)
+        }
+        return submitAuthRequest("/api/auth/mfa/skip", payload)
+    }
+
     suspend fun loginOwner(identifier: String, password: String): AuthSessionResponse {
         val payload = JSONObject().apply {
             put("identifier", identifier.trim())
@@ -190,14 +202,30 @@ class EchoTraceApiClient @Inject constructor(
     suspend fun registerOwner(
         identifier: String,
         password: String,
-        displayName: String? = null
+        displayName: String? = null,
+        enableMfa: Boolean = false
     ): AuthSessionResponse {
         val payload = JSONObject().apply {
             put("username", identifier.trim())
             if (!displayName.isNullOrBlank()) put("displayName", displayName.trim())
             put("password", password)
+            put("enableMfa", enableMfa)
+            put("skipMfa", !enableMfa)
         }
         return submitAuthRequest("/api/auth/register", payload)
+    }
+
+    suspend fun loginWithGoogle(
+        idToken: String,
+        enableMfa: Boolean? = null,
+        skipMfa: Boolean? = null
+    ): AuthSessionResponse {
+        val payload = JSONObject().apply {
+            put("idToken", idToken.trim())
+            if (enableMfa != null) put("enableMfa", enableMfa)
+            if (skipMfa != null) put("skipMfa", skipMfa)
+        }
+        return submitAuthRequest("/api/auth/google", payload)
     }
 
     suspend fun logoutOwner() {
@@ -963,20 +991,36 @@ class EchoTraceApiClient @Inject constructor(
                 tenantId = obj.optString("tenantId").takeIf { it.isNotBlank() && it != "null" },
                 tenantName = obj.optString("tenantName").takeIf { it.isNotBlank() && it != "null" },
                 vaultId = obj.optString("vaultId").takeIf { it.isNotBlank() && it != "null" },
+                authProvider = obj.optString("authProvider", "local").ifBlank { "local" },
+                avatarUrl = obj.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
                 mfaEnabled = obj.optBoolean("mfaEnabled", false),
+                mfaOptedOut = obj.optBoolean("mfaOptedOut", false),
                 createdAt = obj.optString("createdAt").takeIf { it.isNotBlank() && it != "null" }
             )
         }
 
         fun parseAuthMe(json: JSONObject): AuthMeResponse {
             val userObj = json.optJSONObject("user")
+            val providersObj = json.optJSONObject("authProviders")
+            val authProviders = if (providersObj != null) {
+                AuthProvidersInfo(
+                    local = providersObj.optBoolean("local", true),
+                    googleEnabled = providersObj.optBoolean("googleEnabled", false),
+                    googleClientId = providersObj.optString("googleClientId").takeIf { it.isNotBlank() && it != "null" },
+                    firebaseProjectId = providersObj.optString("firebaseProjectId").takeIf { it.isNotBlank() && it != "null" }
+                )
+            } else {
+                AuthProvidersInfo()
+            }
             return AuthMeResponse(
                 authenticated = json.optBoolean("authenticated", false),
                 mode = json.optString("mode").takeIf { it.isNotBlank() && it != "null" },
                 requireAuth = json.optBoolean("requireAuth", true),
                 requireMfa = json.optBoolean("requireMfa", true),
                 mfaVerified = json.optBoolean("mfaVerified", false),
+                mfaOptedOut = json.optBoolean("mfaOptedOut", false),
                 hasRegisteredUsers = json.optBoolean("hasRegisteredUsers", false),
+                authProviders = authProviders,
                 user = userObj?.let { parseOwnerUser(it) }
             )
         }

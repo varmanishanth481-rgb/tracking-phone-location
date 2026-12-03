@@ -75,6 +75,14 @@ class EchoTracePreferences @Inject constructor(
         get() = prefs.getString(KEY_AUTH_DISPLAY_NAME, "") ?: ""
         set(value) = prefs.edit().putString(KEY_AUTH_DISPLAY_NAME, value.trim()).apply()
 
+    var authProvider: String
+        get() = prefs.getString(KEY_AUTH_PROVIDER, "local") ?: "local"
+        set(value) = prefs.edit().putString(KEY_AUTH_PROVIDER, value.trim()).apply()
+
+    var googleClientId: String
+        get() = prefs.getString(KEY_GOOGLE_CLIENT_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_GOOGLE_CLIENT_ID, value.trim()).apply()
+
     fun hasOwnerCredentials(): Boolean = sessionToken.isNotBlank() || ownerKey.isNotBlank()
 
     fun saveOwnerSession(token: String, user: OwnerUser) {
@@ -84,6 +92,7 @@ class EchoTracePreferences @Inject constructor(
             .putString(KEY_AUTH_USERNAME, user.username)
             .putString(KEY_AUTH_EMAIL, user.email.orEmpty())
             .putString(KEY_AUTH_DISPLAY_NAME, user.displayName.orEmpty())
+            .putString(KEY_AUTH_PROVIDER, user.authProvider)
             .apply()
     }
 
@@ -94,6 +103,7 @@ class EchoTracePreferences @Inject constructor(
             .remove(KEY_AUTH_USERNAME)
             .remove(KEY_AUTH_EMAIL)
             .remove(KEY_AUTH_DISPLAY_NAME)
+            .remove(KEY_AUTH_PROVIDER)
             .apply()
     }
 
@@ -103,7 +113,8 @@ class EchoTracePreferences @Inject constructor(
             id = authUserId.ifBlank { "owner" },
             username = authUsername,
             email = authEmail.takeIf { it.isNotBlank() },
-            displayName = authDisplayName.takeIf { it.isNotBlank() }
+            displayName = authDisplayName.takeIf { it.isNotBlank() },
+            authProvider = authProvider.ifBlank { "local" }
         )
     }
 
@@ -206,6 +217,8 @@ class EchoTracePreferences @Inject constructor(
                 .remove(KEY_AUTH_USERNAME)
                 .remove(KEY_AUTH_EMAIL)
                 .remove(KEY_AUTH_DISPLAY_NAME)
+                .remove(KEY_AUTH_PROVIDER)
+                .remove(KEY_GOOGLE_CLIENT_ID)
         }
         editor.apply()
 
@@ -241,6 +254,8 @@ class EchoTracePreferences @Inject constructor(
         private const val KEY_AUTH_USERNAME = "auth_username"
         private const val KEY_AUTH_EMAIL = "auth_email"
         private const val KEY_AUTH_DISPLAY_NAME = "auth_display_name"
+        private const val KEY_AUTH_PROVIDER = "auth_provider"
+        private const val KEY_GOOGLE_CLIENT_ID = "google_client_id"
         private const val KEY_AUTO_BOOT = "auto_start_boot"
         private const val KEY_HIGH_ACCURACY_LOCATION = "high_accuracy_location"
         private const val KEY_CHECKLIST = "android_readiness_checklist"
