@@ -232,19 +232,34 @@ data class OwnerUser(
     val username: String,
     val email: String? = null,
     val displayName: String? = null,
-    val role: String = "owner",
+    val role: String = "tenant_admin",
+    val tenantId: String? = null,
+    val tenantName: String? = null,
+    val vaultId: String? = null,
+    val mfaEnabled: Boolean = false,
     val createdAt: String? = null
+)
+
+data class MfaSetupInfo(
+    val secretBase32: String,
+    val otpauthUri: String,
+    val backupCodes: List<String> = emptyList()
 )
 
 data class AuthMeResponse(
     val authenticated: Boolean,
     val mode: String?,
     val requireAuth: Boolean,
+    val requireMfa: Boolean = true,
+    val mfaVerified: Boolean = false,
     val hasRegisteredUsers: Boolean,
     val user: OwnerUser?
 )
 
 data class AuthSessionResponse(
     val user: OwnerUser,
-    val sessionToken: String
+    val sessionToken: String = "",
+    val mfaRequired: Boolean = false,
+    val mfaToken: String? = null,
+    val mfaSetup: MfaSetupInfo? = null
 )

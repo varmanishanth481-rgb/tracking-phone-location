@@ -80,6 +80,7 @@ export function loadConfig(env = process.env) {
     allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === 'true',
     offlineOnlyGeocode: env.OFFLINE_GEOCODE === 'true',
     requireAuth: env.REQUIRE_AUTH !== 'false',
+    requireMfa: env.REQUIRE_MFA !== 'false',
     sessionSecret,
     corsOrigins: String(env.CORS_ORIGINS || '')
       .split(',')

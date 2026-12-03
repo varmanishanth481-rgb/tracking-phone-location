@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Public Lost &amp; Found Device Reporting — EchoTrace</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">ET</div>
+      <div>
+        <div class="brand-title">Public Lost &amp; Found Recovery Portal</div>
+        <div class="brand-sub">Zero-PII Blind Identifier Matching &bull; X25519 Sealed-Box Owner Handoff</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="theme-switcher" role="group" aria-label="Color theme">
+        <button class="theme-btn active" type="button" data-theme-choice="dark" aria-pressed="true" title="Deep Dark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+          <span class="theme-btn-label">Dark</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="oled" aria-pressed="false" title="Midnight OLED">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span class="theme-btn-label">OLED</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="light" aria-pressed="false" title="Clean Light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2m10-10h-2M4 12H2m15.36 6.36-1.41-1.41M8.05 8.05 6.64 6.64m10.72 0-1.41 1.41M8.05 15.95l-1.41 1.41"/></svg>
+          <span class="theme-btn-label">Light</span>
+        </button>
+      </div>
+      <span class="badge badge-emerald">ABSOLUTE DATA PRIVACY</span>
+      <a id="backToDashboardLink" class="btn btn-sm" href="/">Owner Sign In / Vault</a>
+      <button id="openSettingsBtn" class="btn btn-sm" type="button" aria-haspopup="dialog">Settings</button>
+    </div>
+  </header>
+
+  <main class="mobile-container container-lg">
+    <div class="alert-banner alert-info" style="font-size: 0.83rem;">
+      <div>
+        <strong>Privacy Guarantee:</strong> This public portal never exposes owner names, emails, tenant workspaces, or live locations. Any matched report is immediately sealed with the owner&rsquo;s <code>X25519</code> vault public key so only their MFA-verified personal vault can decrypt it.
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <section class="panel stack-md">
+        <div class="panel-header" style="margin-bottom: 0;">
+          <div>
+            <h1 class="panel-title">Submit Public Lost / Found Device Report</h1>
+            <p class="panel-sub">Report a found item or log an anonymous lost-device incident without revealing private identity details.</p>
+          </div>
+        </div>
+
+        <form id="publicReportForm" class="stack-sm">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="pubReportType">Report Type</label>
+              <select id="pubReportType" class="select">
+                <option value="found_device">I Found a Device (Safe Drop-Off)</option>
+                <option value="lost_device">Report My Lost Device (Anonymous Intake)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="pubCategory">Device Category</label>
+              <select id="pubCategory" class="select">
+                <option value="phone">Smartphone</option>
+                <option value="tablet">Tablet</option>
+                <option value="laptop">Laptop</option>
+                <option value="wearable">Wearable / Watch</option>
+                <option value="other">Other Electronic Device</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label" for="pubIdentifierInput">Recovery QR Code, Serial, IMEI, or Tag ID (Optional)</label>
+            <input id="pubIdentifierInput" class="input" type="text" maxlength="128" placeholder="e.g. find_... or serial / recovery tag" />
+            <div class="panel-sub" style="font-size: 0.74rem; margin-top: 4px;">
+              Checked via blind HMAC-SHA256 matching without disclosing whether an owner account exists.
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label" for="pubCoarseArea">City / Neighborhood / Venue (No private home address)</label>
+            <input id="pubCoarseArea" class="input" type="text" maxlength="80" placeholder="e.g. HITEC City Metro Station, Hyderabad" />
+          </div>
+
+          <div>
+            <label class="field-label" for="pubFinderNote">Description or Safe Drop-Off Instructions</label>
+            <textarea id="pubFinderNote" class="textarea" rows="3" maxlength="280" placeholder="Describe where the device was found or left (e.g., Security Desk at Gate 2)..." required></textarea>
+          </div>
+
+          <div>
+            <label class="field-label" for="pubContactHint">Optional Safe Contact Hint (Desk Ext / Public Email)</label>
+            <input id="pubContactHint" class="input" type="text" maxlength="120" placeholder="Optional: Security Front Desk Ext 104" />
+          </div>
+
+          <div class="row-wrap">
+            <button id="pubAttachGpsBtn" class="btn btn-sm" type="button">Attach My Current GPS Pin (Optional)</button>
+            <span id="pubGpsStatus" style="font-size: 0.78rem; color: var(--text-secondary);">No GPS attached</span>
+          </div>
+
+          <button id="pubSubmitBtn" class="btn btn-emerald" type="submit">Encrypt &amp; Submit Public Report</button>
+        </form>
+
+        <div id="pubSuccessBox" class="alert-banner alert-emerald hidden" style="flex-direction: column; align-items: flex-start; gap: 6px;"></div>
+        <div id="pubErrorBox" class="alert-banner alert-sos hidden"></div>
+      </section>
+
+      <div class="stack-md">
+        <section class="panel stack-sm">
+          <div class="panel-header" style="margin-bottom: 0;">
+            <div>
+              <h2 class="panel-title">Check Anonymous Report Status</h2>
+              <p class="panel-sub">Use your tracking code and private claim secret receipt.</p>
+            </div>
+          </div>
+          <form id="pubStatusForm" class="stack-sm">
+            <div class="grid-2">
+              <input id="pubTrackCodeInput" class="input" type="text" placeholder="Tracking Code (trk_...)" required />
+              <input id="pubClaimSecretInput" class="input" type="password" placeholder="Claim Secret (clm_...)" required />
+            </div>
+            <button class="btn btn-primary btn-sm" type="submit">Check Report Status</button>
+          </form>
+          <div id="pubStatusResult" class="panel-sub"></div>
+        </section>
+
+        <section class="panel stack-sm">
+          <div class="panel-header" style="margin-bottom: 0;">
+            <div>
+              <h2 class="panel-title">Public Zero-PII Lost Device Board</h2>
+              <p class="panel-sub">Only explicitly opted-in, anonymized device alerts (no owner PII or exact GPS).</p>
+            </div>
+            <button id="pubRefreshAlertsBtn" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+          <form id="pubAlertFilterForm" class="row-wrap">
+            <input id="pubFilterArea" class="input" type="text" placeholder="Filter city/area..." style="flex: 1; min-width: 120px;" />
+            <select id="pubFilterCategory" class="select" style="width: 130px;">
+              <option value="">All types</option>
+              <option value="phone">Phone</option>
+              <option value="tablet">Tablet</option>
+              <option value="laptop">Laptop</option>
+              <option value="wearable">Wearable</option>
+              <option value="other">Other</option>
+            </select>
+            <button class="btn btn-sm" type="submit">Search</button>
+          </form>
+          <div id="pubAlertsList" class="feed-list" style="max-height: 360px;"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/js/theme.js"></script>
+  <script type="module" src="/js/report.js"></script>
+</body>
+</html>

@@ -18,6 +18,7 @@ import com.echotrace.tracker.data.EchoTracePreferences
 import com.echotrace.tracker.data.EngineMetricsSummary
 import com.echotrace.tracker.data.FinderCardInfo
 import com.echotrace.tracker.data.LocationFix
+import com.echotrace.tracker.data.MfaSetupInfo
 import com.echotrace.tracker.data.OfflinePingQueue
 import com.echotrace.tracker.data.OwnerUser
 import com.echotrace.tracker.data.ServiceLiveState
@@ -66,6 +67,8 @@ data class EchoTraceUiState(
     val hasRegisteredUsers: Boolean = false,
     val currentUser: OwnerUser? = null,
     val authError: String? = null,
+    val pendingMfaToken: String? = null,
+    val pendingMfaSetup: MfaSetupInfo? = null,
     val pairedDeviceId: String = "",
     val pairedBeaconToken: String = "",
     val pairedDeviceName: String = "",
@@ -448,12 +451,25 @@ class EchoTraceViewModel @Inject constructor(
             _uiState.update { it.copy(isBusy = true, authError = null, serverUrl = prefs.serverBaseUrl) }
             runCatching { apiClient.loginOwner(cleanId, password) }
                 .onSuccess { session ->
+                    if (session.mfaRequired && !session.mfaToken.isNullOrBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                pendingMfaToken = session.mfaToken,
+                                pendingMfaSetup = session.mfaSetup,
+                                authError = null
+                            )
+                        }
+                        return@onSuccess
+                    }
                     _uiState.update {
                         it.copy(
                             isAuthenticated = true,
                             authMode = "bearer-session",
                             hasRegisteredUsers = true,
                             currentUser = session.user,
+                            pendingMfaToken = null,
+                            pendingMfaSetup = null,
                             authError = null
                         )
                     }
@@ -498,12 +514,25 @@ class EchoTraceViewModel @Inject constructor(
             _uiState.update { it.copy(isBusy = true, authError = null, serverUrl = prefs.serverBaseUrl) }
             runCatching { apiClient.registerOwner(cleanId, password, displayName.ifBlank { null }) }
                 .onSuccess { session ->
+                    if (session.mfaRequired && !session.mfaToken.isNullOrBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                pendingMfaToken = session.mfaToken,
+                                pendingMfaSetup = session.mfaSetup,
+                                authError = null
+                            )
+                        }
+                        return@onSuccess
+                    }
                     _uiState.update {
                         it.copy(
                             isAuthenticated = true,
                             authMode = "bearer-session",
                             hasRegisteredUsers = true,
                             currentUser = session.user,
+                            pendingMfaToken = null,
+                            pendingMfaSetup = null,
                             authError = null
                         )
                     }
@@ -519,6 +548,47 @@ class EchoTraceViewModel @Inject constructor(
                     }
                 }
         }
+    }
+
+    fun verifyMfaCode(code: String) {
+        val token = _uiState.value.pendingMfaToken
+        if (token.isNullOrBlank()) return
+        val clean = code.trim()
+        if (clean.isBlank()) {
+            _uiState.update { it.copy(authError = "Enter your 6-digit TOTP code or backup recovery code.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, authError = null) }
+            runCatching { apiClient.verifyMfa(token, clean) }
+                .onSuccess { session ->
+                    _uiState.update {
+                        it.copy(
+                            isAuthenticated = true,
+                            authMode = "bearer-session",
+                            hasRegisteredUsers = true,
+                            currentUser = session.user,
+                            pendingMfaToken = null,
+                            pendingMfaSetup = null,
+                            authError = null
+                        )
+                    }
+                    setMessage("MFA verified. Private vault unlocked.")
+                    refreshServerAndDevices()
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            authError = err.message ?: "MFA verification failed."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun cancelMfaChallenge() {
+        _uiState.update { it.copy(pendingMfaToken = null, pendingMfaSetup = null, authError = null) }
     }
 
     fun logoutOwnerAccount() {

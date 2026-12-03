@@ -824,6 +824,118 @@ export function createStaticBackend({ storage = createSafeStorage('localStorage'
       };
     }
 
+    const publicAlertMatch = cleanPath.match(/^\/api\/owner\/devices\/([^/]+)\/public-alert$/);
+    if (publicAlertMatch && method === 'POST') {
+      const dev = findDevice(decodeURIComponent(publicAlertMatch[1]));
+      dev.publicAlert = {
+        enabled: Boolean(body.enabled),
+        alertId: dev.publicAlert?.alertId || `pal_${dev.id}`,
+        coarseArea: String(body.coarseArea || '').trim() || dev.publicAlert?.coarseArea || null,
+        category: body.category || dev.publicAlert?.category || 'phone',
+        rewardHint: String(body.rewardHint || '').trim() || null,
+        publishedAt: body.enabled ? new Date().toISOString() : null
+      };
+      if (body.enabled) dev.lostMode = true;
+      persist();
+      return { device: dev };
+    }
+
+    const recoveryTagsMatch = cleanPath.match(/^\/api\/owner\/devices\/([^/]+)\/recovery-tags$/);
+    if (recoveryTagsMatch && method === 'POST') {
+      const dev = findDevice(decodeURIComponent(recoveryTagsMatch[1]));
+      dev.recoveryTags = dev.recoveryTags || [];
+      dev.recoveryTags.unshift({
+        id: `tag_${Date.now().toString(36)}`,
+        tagType: body.tagType || 'custom_tag',
+        hint: String(body.hint || '').trim() || '***demo',
+        createdAt: new Date().toISOString()
+      });
+      persist();
+      return { device: dev };
+    }
+
+    const recoveryTagDelMatch = cleanPath.match(/^\/api\/owner\/devices\/([^/]+)\/recovery-tags\/([^/]+)$/);
+    if (recoveryTagDelMatch && method === 'DELETE') {
+      const dev = findDevice(decodeURIComponent(recoveryTagDelMatch[1]));
+      const tagId = decodeURIComponent(recoveryTagDelMatch[2]);
+      dev.recoveryTags = (dev.recoveryTags || []).filter((t) => t.id !== tagId);
+      persist();
+      return { device: dev };
+    }
+
+    /* ---------- Zero-PII Public Reporting Endpoints (Static Preview) ---------- */
+    if (cleanPath === '/api/public/alerts' && method === 'GET') {
+      const alerts = state.devices
+        .filter((d) => d.publicAlert?.enabled && d.lostMode)
+        .map((d) => ({
+          alertId: d.publicAlert.alertId || `pal_${d.id}`,
+          deviceLabel: d.name,
+          platform: d.platform,
+          category: d.publicAlert.category || 'phone',
+          coarseArea: d.publicAlert.coarseArea || 'Demo Campus Area',
+          safeReturnNote: d.ownerReturnNote,
+          rewardHint: d.publicAlert.rewardHint || null,
+          finderCode: d.finderCode,
+          publishedAt: d.publicAlert.publishedAt || new Date().toISOString()
+        }));
+      return { alerts };
+    }
+
+    if (cleanPath === '/api/public/reports' && method === 'POST') {
+      state.publicReports = state.publicReports || [];
+      const trackingCode = `trk_${Math.random().toString(36).slice(2, 10)}`;
+      const claimSecret = `clm_${Math.random().toString(36).slice(2, 14)}`;
+      const reportId = `pub_${Date.now().toString(36)}`;
+      const ident = String(body.identifierCode || '').trim();
+      const matched = ident ? state.devices.find((d) => d.finderCode === ident) : null;
+      const nowIso = new Date().toISOString();
+      if (matched && body.reportType !== 'lost_device') {
+        matched.finderReports = matched.finderReports || [];
+        matched.finderReports.unshift({
+          id: reportId,
+          trackingCode,
+          source: 'public_portal',
+          ts: nowIso,
+          finderNote: String(body.finderNote || '').trim(),
+          contactHint: String(body.contactHint || '').trim() || null,
+          lat: body.lat ?? null,
+          lng: body.lng ?? null
+        });
+      }
+      state.publicReports.push({
+        reportId,
+        trackingCode,
+        claimSecret,
+        reportType: body.reportType || 'found_device',
+        status: matched ? 'sealed_for_owner' : 'received',
+        coarseArea: body.coarseArea || null,
+        deviceCategory: body.category || 'phone',
+        receivedAt: nowIso,
+        updatedAt: nowIso
+      });
+      persist();
+      return {
+        reportId,
+        trackingCode,
+        claimSecret,
+        reportType: body.reportType || 'found_device',
+        status: 'accepted',
+        receivedAt: nowIso,
+        privacyNotice: 'Static preview report recorded locally.'
+      };
+    }
+
+    const pubStatusMatch = cleanPath.match(/^\/api\/public\/reports\/([^/]+)$/);
+    if (pubStatusMatch && method === 'GET') {
+      const code = decodeURIComponent(pubStatusMatch[1]);
+      const secret = headers['x-report-claim-secret'] || headers['X-Report-Claim-Secret'] || '';
+      const found = (state.publicReports || []).find((r) => r.trackingCode === code);
+      if (!found || found.claimSecret !== secret) {
+        throw new Error('Public report not found or invalid claim secret.');
+      }
+      return found;
+    }
+
     throw new Error('Action requires a live EchoTrace server backend.');
   }
 

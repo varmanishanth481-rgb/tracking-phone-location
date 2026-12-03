@@ -174,6 +174,7 @@ export class VaultDatabase {
     this.recordMigration(1);
     this.applyMigrationV2();
     this.applyMigrationV3();
+    this.applyMigrationV4();
     this.closed = false;
   }
 
@@ -197,6 +198,144 @@ export class VaultDatabase {
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL;');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_devices_uid ON devices(uid, created_at);');
     this.recordMigration(3);
+  }
+
+  applyMigrationV4() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        tier TEXT NOT NULL DEFAULT 'personal',
+        isolation_mode TEXT NOT NULL DEFAULT 'strict',
+        owner_user_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tenant_memberships (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'device_owner',
+        status TEXT NOT NULL DEFAULT 'active',
+        invited_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(tenant_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_memberships_user ON tenant_memberships(user_id, tenant_id);
+
+      CREATE TABLE IF NOT EXISTS user_mfa (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        totp_secret_enc TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        verified_at TEXT,
+        last_used_step INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mfa_backup_codes (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mfa_backup_user ON mfa_backup_codes(user_id, used_at);
+
+      CREATE TABLE IF NOT EXISTS user_vaults (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL,
+        key_version INTEGER NOT NULL DEFAULT 1,
+        dek_wrapped TEXT NOT NULL,
+        x25519_public_key TEXT NOT NULL,
+        x25519_private_key_wrapped TEXT NOT NULL,
+        profile_enc TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_vaults_tenant ON user_vaults(tenant_id, user_id);
+
+      CREATE TABLE IF NOT EXISTS personal_vault_entries (
+        id TEXT PRIMARY KEY,
+        vault_id TEXT NOT NULL REFERENCES user_vaults(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'note',
+        payload_enc TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pve_vault ON personal_vault_entries(vault_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS device_recovery_tags (
+        id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL,
+        owner_uid TEXT NOT NULL,
+        tag_type TEXT NOT NULL DEFAULT 'custom_tag',
+        tag_hash TEXT NOT NULL UNIQUE,
+        hint_enc TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_recovery_tags_device ON device_recovery_tags(device_id);
+      CREATE INDEX IF NOT EXISTS idx_recovery_tags_hash ON device_recovery_tags(tag_hash);
+
+      CREATE TABLE IF NOT EXISTS public_lost_reports (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        tracking_code TEXT NOT NULL UNIQUE,
+        claim_secret_hash TEXT NOT NULL,
+        report_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'received',
+        matched_device_id TEXT REFERENCES devices(id) ON DELETE SET NULL,
+        matched_tenant_id TEXT,
+        matched_vault_id TEXT,
+        identifier_hash TEXT,
+        coarse_area TEXT,
+        device_category TEXT NOT NULL DEFAULT 'phone',
+        payload_enc TEXT NOT NULL,
+        ts_iso TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_reports_tracking ON public_lost_reports(tracking_code);
+      CREATE INDEX IF NOT EXISTS idx_public_reports_identifier ON public_lost_reports(identifier_hash);
+      CREATE INDEX IF NOT EXISTS idx_public_reports_device ON public_lost_reports(matched_device_id, seq DESC);
+    `);
+
+    const devCols = this.db.prepare('PRAGMA table_info(devices)').all();
+    const ensureDevCol = (name, sqlType) => {
+      if (!devCols.some((c) => c.name === name)) {
+        this.db.exec(`ALTER TABLE devices ADD COLUMN ${name} ${sqlType};`);
+      }
+    };
+    ensureDevCol('tenant_id', "TEXT NOT NULL DEFAULT 'tenant-local'");
+    ensureDevCol('vault_id', 'TEXT');
+    ensureDevCol('public_alert_enabled', 'INTEGER NOT NULL DEFAULT 0');
+    ensureDevCol('public_alert_id', 'TEXT');
+    ensureDevCol('public_coarse_area', 'TEXT');
+    ensureDevCol('public_category', "TEXT NOT NULL DEFAULT 'phone'");
+    ensureDevCol('public_reward_hint', 'TEXT');
+    ensureDevCol('public_alert_published_at', 'TEXT');
+
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_devices_tenant_uid ON devices(tenant_id, uid, created_at);');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_public_alert ON devices(public_alert_id) WHERE public_alert_id IS NOT NULL;');
+
+    const nowIso = new Date().toISOString();
+    const localTenant = this.db.prepare('SELECT id FROM tenants WHERE id = ?').get('tenant-local');
+    if (!localTenant) {
+      this.db
+        .prepare(
+          `INSERT INTO tenants (id, slug, name, tier, isolation_mode, owner_user_id, created_at, updated_at)
+           VALUES ('tenant-local', 'local-default', 'System Local Workspace', 'personal', 'strict', NULL, ?, ?)`
+        )
+        .run(nowIso, nowIso);
+    }
+
+    this.recordMigration(4);
   }
 
   recordMigration(version) {
@@ -262,21 +401,36 @@ export class VaultDatabase {
     return { path: destPath, sizeBytes: stat.size };
   }
 
-  getStats({ ownerUid = null } = {}) {
+  getStats({ ownerUid = null, tenantId = null } = {}) {
+    const devClauses = [];
+    const devParams = [];
+    if (tenantId) {
+      devClauses.push('tenant_id = ?');
+      devParams.push(tenantId);
+    }
+    if (ownerUid) {
+      devClauses.push('uid = ?');
+      devParams.push(ownerUid);
+    }
+    const devWhere = devClauses.length ? `WHERE ${devClauses.join(' AND ')}` : '';
+
     const countScoped = (table, extraWhere = '') => {
-      if (!ownerUid) {
+      if (devClauses.length === 0) {
         return this.db.prepare(`SELECT COUNT(*) AS c FROM ${table} t ${extraWhere}`).get().c;
       }
-      const whereClause = extraWhere ? `${extraWhere} AND d.uid = ?` : 'WHERE d.uid = ?';
+      const joinedClauses = [];
+      if (extraWhere) {
+        joinedClauses.push(extraWhere.replace(/^WHERE\s+/i, ''));
+      }
+      if (tenantId) joinedClauses.push('d.tenant_id = ?');
+      if (ownerUid) joinedClauses.push('d.uid = ?');
       return this.db
-        .prepare(`SELECT COUNT(*) AS c FROM ${table} t JOIN devices d ON d.id = t.device_id ${whereClause}`)
-        .get(ownerUid).c;
+        .prepare(`SELECT COUNT(*) AS c FROM ${table} t JOIN devices d ON d.id = t.device_id WHERE ${joinedClauses.join(' AND ')}`)
+        .get(...devParams).c;
     };
 
     const counts = {
-      devices: ownerUid
-        ? this.db.prepare('SELECT COUNT(*) AS c FROM devices WHERE uid = ?').get(ownerUid).c
-        : this.db.prepare('SELECT COUNT(*) AS c FROM devices').get().c,
+      devices: this.db.prepare(`SELECT COUNT(*) AS c FROM devices ${devWhere}`).get(...devParams).c,
       locationPoints: countScoped('location_points'),
       geofences: countScoped('geofences'),
       pendingCommands: countScoped('device_commands', "WHERE t.status = 'queued'"),
@@ -287,7 +441,15 @@ export class VaultDatabase {
       emergencyShares: countScoped('emergency_shares', 'WHERE t.revoked = 0'),
       webhookOutboxPending: countScoped('webhook_deliveries', "WHERE t.status = 'pending'"),
       webhookDeadLetters: countScoped('webhook_deliveries', "WHERE t.status = 'dead_letter'"),
-      users: ownerUid ? 1 : this.db.prepare('SELECT COUNT(*) AS c FROM users').get().c
+      users: tenantId
+        ? this.db.prepare('SELECT COUNT(*) AS c FROM tenant_memberships WHERE tenant_id = ?').get(tenantId).c
+        : (ownerUid ? 1 : this.db.prepare('SELECT COUNT(*) AS c FROM users').get().c),
+      tenants: ownerUid
+        ? this.db.prepare('SELECT COUNT(*) AS c FROM tenant_memberships WHERE user_id = ?').get(ownerUid).c
+        : this.db.prepare('SELECT COUNT(*) AS c FROM tenants').get().c,
+      publicReports: tenantId
+        ? this.db.prepare('SELECT COUNT(*) AS c FROM public_lost_reports WHERE matched_tenant_id = ?').get(tenantId).c
+        : this.db.prepare('SELECT COUNT(*) AS c FROM public_lost_reports').get().c
     };
 
     let dbSizeBytes = 0;

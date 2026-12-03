@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAppServer } from '../server/app.mjs';
+import { generateTotpCode } from '../server/mfa.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
 import { tryDecodeWsFrame } from '../server/ws.mjs';
 
@@ -175,26 +176,36 @@ test('Owner WebSocket streams are isolated per authenticated user account', asyn
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: 'ws_alice', password: 'AlicePassword123' })
     })).json();
+    const mfaA = await (await fetch(`http://127.0.0.1:${port}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: regA.mfaToken, code: generateTotpCode(regA.mfaSetup.secretBase32) })
+    })).json();
     const regB = await (await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: 'ws_bob', password: 'BobPassword123' })
     })).json();
+    const mfaB = await (await fetch(`http://127.0.0.1:${port}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: regB.mfaToken, code: generateTotpCode(regB.mfaSetup.secretBase32) })
+    })).json();
 
     wsA = await connectRawWebSocket({
       port,
       pathWithQuery: '/ws/owner',
-      headers: { Authorization: `Bearer ${regA.sessionToken}` }
+      headers: { Authorization: `Bearer ${mfaA.sessionToken}` }
     });
     wsB = await connectRawWebSocket({
       port,
       pathWithQuery: '/ws/owner',
-      headers: { Authorization: `Bearer ${regB.sessionToken}` }
+      headers: { Authorization: `Bearer ${mfaB.sessionToken}` }
     });
 
     const createA = await fetch(`http://127.0.0.1:${port}/api/owner/devices`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${regA.sessionToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mfaA.sessionToken}` },
       body: JSON.stringify({ name: 'Alice WS Phone', platform: 'android' })
     });
     assert.equal(createA.status, 201);
@@ -206,7 +217,7 @@ test('Owner WebSocket streams are isolated per authenticated user account', asyn
     // Owner WS also connects cleanly using a short-lived streamToken (cross-origin SSE/WS fallback)
     const stRes = await fetch(`http://127.0.0.1:${port}/api/auth/stream-token`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${regA.sessionToken}` }
+      headers: { Authorization: `Bearer ${mfaA.sessionToken}` }
     });
     assert.equal(stRes.status, 200);
     const { streamToken } = await stRes.json();

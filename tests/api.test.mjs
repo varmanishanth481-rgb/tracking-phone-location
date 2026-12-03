@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createAppServer } from '../server/app.mjs';
 import { destinationPoint } from '../server/geo.mjs';
+import { generateTotpCode } from '../server/mfa.mjs';
 import { RecoveryVaultStore } from '../server/store.mjs';
 
 async function startTestServer() {
@@ -300,7 +301,20 @@ test('End-to-end API flow: SQLite vault, token rotation, geofence breach, comman
       body: JSON.stringify({ username: 'nishanth', password: 'StrongPassword123' })
     });
     assert.equal(regRes.status, 201);
-    const { sessionToken } = await regRes.json();
+    const regJson = await regRes.json();
+    assert.equal(regJson.mfaRequired, true);
+    assert.ok(regJson.mfaSetup?.secretBase32);
+
+    const mfaRes = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mfaToken: regJson.mfaToken,
+        code: generateTotpCode(regJson.mfaSetup.secretBase32)
+      })
+    });
+    assert.equal(mfaRes.status, 200);
+    const { sessionToken } = await mfaRes.json();
 
     const bearerRes = await fetch(`${ctx.baseUrl}/api/owner/devices`, {
       headers: { Authorization: `Bearer ${sessionToken}` }
@@ -366,7 +380,7 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
     assert.ok(html.includes('id="authLoginForm"'));
     assert.ok(html.includes('id="authRegisterForm"'));
 
-    // 2. User A signs up with email & displayName and gets HttpOnly cookie + bearer sessionToken
+    // 2. User A signs up -> receives MFA enrollment challenge; pre-MFA token is blocked from vault & devices
     const regA = await fetch(`${ctx.baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -377,11 +391,28 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
       })
     });
     assert.equal(regA.status, 201);
-    const cookieA = (regA.headers.get('set-cookie') || '').split(';')[0];
+    const regBodyA = await regA.json();
+    assert.equal(regBodyA.mfaRequired, true);
+    assert.equal(regBodyA.user.email, 'usera@example.com');
+    assert.equal(regBodyA.user.displayName, 'User Alpha');
+    const secretA = regBodyA.mfaSetup.secretBase32;
+    const backupCodesA = regBodyA.mfaSetup.backupCodes;
+    assert.equal(backupCodesA.length, 8);
+
+    const preMfaBlocked = await fetch(`${ctx.baseUrl}/api/vault`, {
+      headers: { Authorization: `Bearer ${regBodyA.mfaToken}` }
+    });
+    assert.equal(preMfaBlocked.status, 403);
+    assert.equal((await preMfaBlocked.json()).code, 'MFA_REQUIRED');
+
+    const verifyA = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: regBodyA.mfaToken, code: generateTotpCode(secretA) })
+    });
+    assert.equal(verifyA.status, 200);
+    const cookieA = (verifyA.headers.get('set-cookie') || '').split(';')[0];
     assert.ok(cookieA.startsWith('echotrace_session='));
-    const bodyA = await regA.json();
-    assert.equal(bodyA.user.email, 'usera@example.com');
-    assert.equal(bodyA.user.displayName, 'User Alpha');
 
     // User A creates a private device + demo device using cookie auth
     const createA = await fetch(`${ctx.baseUrl}/api/owner/devices`, {
@@ -398,34 +429,45 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
     });
     assert.equal(demoA.status, 201);
 
-    // 3. User B can independently sign up and has completely isolated devices
+    // 3. User B can independently sign up + verify MFA and has completely isolated tenant & devices
     const regB = await fetch(`${ctx.baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: 'user_beta', password: 'BetaPassword123' })
     });
     assert.equal(regB.status, 201);
-    const { sessionToken: tokenB } = await regB.json();
+    const regBodyB = await regB.json();
+    const verifyB = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mfaToken: regBodyB.mfaToken,
+        code: generateTotpCode(regBodyB.mfaSetup.secretBase32)
+      })
+    });
+    assert.equal(verifyB.status, 200);
+    const { sessionToken: tokenB } = await verifyB.json();
 
     const listB = await (await fetch(`${ctx.baseUrl}/api/owner/devices`, {
       headers: { Authorization: `Bearer ${tokenB}` }
     })).json();
     assert.equal(listB.devices.length, 0);
 
-    // User B is blocked from reading/modifying/deleting/exporting User A's device
+    // User B is blocked from reading/modifying/deleting/exporting User A's device (cross-tenant denial)
     const patchDenied = await fetch(`${ctx.baseUrl}/api/owner/devices/${devA.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
       body: JSON.stringify({ name: 'Hijacked' })
     });
     assert.equal(patchDenied.status, 403);
+    assert.equal((await patchDenied.json()).code, 'CROSS_TENANT_FORBIDDEN');
 
     const metricsB = await (await fetch(`${ctx.baseUrl}/api/owner/metrics`, {
       headers: { Authorization: `Bearer ${tokenB}` }
     })).json();
     assert.equal(metricsB.database.counts.devices, 0);
 
-    // 4. User A logs out -> cookie cleared, then logs back in
+    // 4. User A logs out -> cookie cleared, then logs back in with backup code MFA
     const logoutRes = await fetch(`${ctx.baseUrl}/api/auth/logout`, {
       method: 'POST',
       headers: { Cookie: cookieA }
@@ -446,14 +488,23 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
       body: JSON.stringify({ identifier: 'usera@example.com', password: 'AlphaPassword123' })
     });
     assert.equal(loginA.status, 200);
-    const { sessionToken: tokenA2 } = await loginA.json();
+    const loginChallengeA = await loginA.json();
+    assert.equal(loginChallengeA.mfaRequired, true);
+
+    const mfaLoginA = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfaToken: loginChallengeA.mfaToken, code: backupCodesA[0] })
+    });
+    assert.equal(mfaLoginA.status, 200);
+    const { sessionToken: tokenA2 } = await mfaLoginA.json();
 
     const listA = await (await fetch(`${ctx.baseUrl}/api/owner/devices`, {
       headers: { Authorization: `Bearer ${tokenA2}` }
     })).json();
     assert.equal(listA.devices.length, 2);
 
-    // 5. Cross-origin HTTPS login sets SameSite=None; Secure and stream-token authorizes SSE without headers/cookies
+    // 5. Cross-origin HTTPS login sets SameSite=None; Secure after MFA and stream-token authorizes SSE
     const crossLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: {
@@ -464,7 +515,18 @@ test('Multi-user Sign Up, Sign In, Sign Out, cookie auth, and per-user private d
       body: JSON.stringify({ identifier: 'usera@example.com', password: 'AlphaPassword123' })
     });
     assert.equal(crossLogin.status, 200);
-    const crossCookie = crossLogin.headers.get('set-cookie') || '';
+    const crossChallenge = await crossLogin.json();
+    const crossMfa = await fetch(`${ctx.baseUrl}/api/auth/mfa/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://varmanishanth481-rgb.github.io',
+        'x-forwarded-proto': 'https'
+      },
+      body: JSON.stringify({ mfaToken: crossChallenge.mfaToken, code: backupCodesA[1] })
+    });
+    assert.equal(crossMfa.status, 200);
+    const crossCookie = crossMfa.headers.get('set-cookie') || '';
     assert.ok(crossCookie.includes('SameSite=None'));
     assert.ok(crossCookie.includes('Secure'));
 

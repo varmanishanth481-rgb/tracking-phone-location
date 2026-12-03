@@ -65,6 +65,7 @@ fun AuthGateScreen(
     var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var showConfirmPassword by remember { mutableStateOf(false) }
+    var mfaCode by remember { mutableStateOf("") }
 
     var serverUrlInput by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
     var showServerEditor by rememberSaveable { mutableStateOf(false) }
@@ -148,145 +149,204 @@ fun AuthGateScreen(
                 }
             }
 
-            OutlinedTextField(
-                value = identifier,
-                onValueChange = {
-                    identifier = it
-                    viewModel.clearAuthError()
-                },
-                label = { Text("Username or Email") },
-                placeholder = { Text("alex or alex@example.com") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Email,
-                    imeAction = ImeAction.Next
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (isRegisterMode) {
-                Text(
-                    "Use 3-40 chars (a-z, 0-9, . _ -) or a valid email address.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = EchoColors.TextSecondary
-                )
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("Display Name (optional)") },
-                    placeholder = { Text("Alex Mercer") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            OutlinedTextField(
-                value = password,
-                onValueChange = {
-                    password = it
-                    viewModel.clearAuthError()
-                },
-                label = { Text(if (isRegisterMode) "Password (8+ chars)" else "Password") },
-                singleLine = true,
-                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { showPassword = !showPassword }) {
-                        Icon(
-                            imageVector = if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                            contentDescription = if (showPassword) "Hide password" else "Show password"
-                        )
+            if (!state.pendingMfaToken.isNullOrBlank()) {
+                state.pendingMfaSetup?.let { setup ->
+                    Surface(
+                        color = EchoColors.Sky.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, EchoColors.Sky.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "TOTP Authenticator Secret: ${setup.secretBase32}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = EchoColors.Sky
+                            )
+                            if (setup.backupCodes.isNotEmpty()) {
+                                Text(
+                                    "Backup Codes: ${setup.backupCodes.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EchoColors.TextPrimary
+                                )
+                            }
+                        }
                     }
-                },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Password,
-                    imeAction = if (isRegisterMode) ImeAction.Next else ImeAction.Done
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
+                }
 
-            if (isRegisterMode) {
                 OutlinedTextField(
-                    value = confirmPassword,
+                    value = mfaCode,
                     onValueChange = {
-                        confirmPassword = it
+                        mfaCode = it
                         viewModel.clearAuthError()
                     },
-                    label = { Text("Confirm Password") },
+                    label = { Text("6-Digit TOTP or Backup Code") },
                     singleLine = true,
-                    visualTransformation = if (showConfirmPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Button(
+                    onClick = { viewModel.verifyMfaCode(mfaCode) },
+                    enabled = !state.isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = EchoColors.Emerald),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Verify MFA & Unlock Vault", color = EchoColors.BgCanvas, fontWeight = FontWeight.Bold)
+                }
+
+                TextButton(
+                    onClick = {
+                        mfaCode = ""
+                        viewModel.cancelMfaChallenge()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Cancel MFA Challenge")
+                }
+            } else {
+                OutlinedTextField(
+                    value = identifier,
+                    onValueChange = {
+                        identifier = it
+                        viewModel.clearAuthError()
+                    },
+                    label = { Text("Username or Email") },
+                    placeholder = { Text("alex or alex@example.com") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Email,
+                        imeAction = ImeAction.Next
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (isRegisterMode) {
+                    Text(
+                        "Use 3-40 chars (a-z, 0-9, . _ -) or a valid email address.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EchoColors.TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text("Display Name (optional)") },
+                        placeholder = { Text("Alex Mercer") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        viewModel.clearAuthError()
+                    },
+                    label = { Text(if (isRegisterMode) "Password (8+ chars)" else "Password") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
+                        IconButton(onClick = { showPassword = !showPassword }) {
                             Icon(
-                                imageVector = if (showConfirmPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                contentDescription = if (showConfirmPassword) "Hide confirm password" else "Show confirm password"
+                                imageVector = if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showPassword) "Hide password" else "Show password"
                             )
                         }
                     },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done
+                        imeAction = if (isRegisterMode) ImeAction.Next else ImeAction.Done
                     ),
                     modifier = Modifier.fillMaxWidth()
                 )
-            }
 
-            Button(
-                onClick = {
-                    if (isRegisterMode) {
-                        viewModel.registerOwnerAccount(
-                            identifier = identifier,
-                            displayName = displayName,
-                            password = password,
-                            confirmPassword = confirmPassword,
-                            serverUrlInput = serverUrlInput
-                        )
-                    } else {
-                        viewModel.loginOwnerAccount(
-                            identifier = identifier,
-                            password = password,
-                            serverUrlInput = serverUrlInput
-                        )
-                    }
-                },
-                enabled = !state.isBusy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isRegisterMode) EchoColors.Emerald else EchoColors.Sky
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (state.isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = EchoColors.BgCanvas
-                    )
-                } else {
-                    Text(
-                        text = if (isRegisterMode) "Create Private Vault Account" else "Sign In to Vault",
-                        color = EchoColors.BgCanvas,
-                        fontWeight = FontWeight.Bold
+                if (isRegisterMode) {
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = {
+                            confirmPassword = it
+                            viewModel.clearAuthError()
+                        },
+                        label = { Text("Confirm Password") },
+                        singleLine = true,
+                        visualTransformation = if (showConfirmPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
+                                Icon(
+                                    imageVector = if (showConfirmPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showConfirmPassword) "Hide confirm password" else "Show confirm password"
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isRegisterMode) "Already have an account?" else "New to EchoTrace?",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = EchoColors.TextSecondary
-                )
-                TextButton(
+                Button(
                     onClick = {
-                        isRegisterMode = !isRegisterMode
-                        viewModel.clearAuthError()
-                    }
+                        if (isRegisterMode) {
+                            viewModel.registerOwnerAccount(
+                                identifier = identifier,
+                                displayName = displayName,
+                                password = password,
+                                confirmPassword = confirmPassword,
+                                serverUrlInput = serverUrlInput
+                            )
+                        } else {
+                            viewModel.loginOwnerAccount(
+                                identifier = identifier,
+                                password = password,
+                                serverUrlInput = serverUrlInput
+                            )
+                        }
+                    },
+                    enabled = !state.isBusy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRegisterMode) EchoColors.Emerald else EchoColors.Sky
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(if (isRegisterMode) "Sign In" else "Create an account")
+                    if (state.isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = EchoColors.BgCanvas
+                        )
+                    } else {
+                        Text(
+                            text = if (isRegisterMode) "Create Private Vault Account" else "Continue to MFA",
+                            color = EchoColors.BgCanvas,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isRegisterMode) "Already have an account?" else "New to EchoTrace?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = EchoColors.TextSecondary
+                    )
+                    TextButton(
+                        onClick = {
+                            isRegisterMode = !isRegisterMode
+                            viewModel.clearAuthError()
+                        }
+                    ) {
+                        Text(if (isRegisterMode) "Sign In" else "Create an account")
+                    }
                 }
             }
         }

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { canListAllTenantDevices } from './rbac.mjs';
+
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 64 * 1024;
 
@@ -159,7 +161,7 @@ export class WebSocketHub {
     this.heartbeatTimer.unref();
   }
 
-  acceptUpgrade(req, socket, head, { role, deviceId = null, ownerUid = null } = {}) {
+  acceptUpgrade(req, socket, head, { role, deviceId = null, ownerUid = null, tenantId = null, tenantRole = 'device_owner' } = {}) {
     const wsKey = req.headers['sec-websocket-key'];
     if (!wsKey) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -178,7 +180,7 @@ export class WebSocketHub {
       ].join('\r\n')
     );
 
-    const client = new WsClient(socket, role, { deviceId, ownerUid });
+    const client = new WsClient(socket, role, { deviceId, ownerUid, tenantId, tenantRole });
     this.allClients.add(client);
 
     if (role === 'owner') {
@@ -306,12 +308,26 @@ export class WebSocketHub {
     return count;
   }
 
-  broadcastOwner(eventObj, targetUid = null) {
+  broadcastOwner(eventObj, targetOrOpts = null) {
+    const opts = typeof targetOrOpts === 'string' ? { targetUid: targetOrOpts } : (targetOrOpts || {});
+    const targetUid = opts.targetUid || null;
+    const targetTenantId = opts.targetTenantId || null;
+    const transformForClient = typeof opts.transformForClient === 'function' ? opts.transformForClient : null;
+
     for (const client of this.ownerClients) {
       const clientUid = client.meta?.ownerUid || null;
-      if (!clientUid || !targetUid || clientUid === targetUid) {
-        client.sendJson(eventObj);
+      const clientTenantId = client.meta?.tenantId || null;
+      const clientRole = client.meta?.tenantRole || 'device_owner';
+
+      if (clientTenantId && targetTenantId && clientTenantId !== targetTenantId) {
+        continue;
       }
+      if (clientUid && targetUid && clientUid !== targetUid) {
+        if (!clientTenantId || !targetTenantId || !canListAllTenantDevices(clientRole)) {
+          continue;
+        }
+      }
+      client.sendJson(transformForClient ? transformForClient(client) : eventObj);
     }
   }
 

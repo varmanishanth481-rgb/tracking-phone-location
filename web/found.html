@@ -16,7 +16,22 @@
       </div>
     </div>
     <div class="topbar-right">
+      <div class="theme-switcher" role="group" aria-label="Color theme">
+        <button class="theme-btn active" type="button" data-theme-choice="dark" aria-pressed="true" title="Deep Dark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+          <span class="theme-btn-label">Dark</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="oled" aria-pressed="false" title="Midnight OLED">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span class="theme-btn-label">OLED</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="light" aria-pressed="false" title="Clean Light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2m10-10h-2M4 12H2m15.36 6.36-1.41-1.41M8.05 8.05 6.64 6.64m10.72 0-1.41 1.41M8.05 15.95l-1.41 1.41"/></svg>
+          <span class="theme-btn-label">Light</span>
+        </button>
+      </div>
       <span class="badge badge-emerald">PRIVACY PROTECTED</span>
+      <a class="btn btn-sm" href="/report">Public Lost &amp; Found Portal</a>
       <button id="openSettingsBtn" class="btn btn-sm" type="button" aria-haspopup="dialog">Settings</button>
     </div>
   </header>
@@ -64,6 +79,7 @@
     </section>
   </main>
 
+  <script type="module" src="/js/theme.js"></script>
   <script type="module" src="/js/found.js"></script>
 </body>
 </html>

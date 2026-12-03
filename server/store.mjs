@@ -3,7 +3,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { detectTelemetryAnomalies, evaluateGeofences } from './analyzer.mjs';
 import { hashSecret, verifySecret } from './auth.mjs';
-import { CryptoVault, GENESIS_HASH, loadOrCreateMasterKey } from './crypto-vault.mjs';
+import {
+  CryptoVault,
+  GENESIS_HASH,
+  isSealedBoxEnvelope,
+  isUserVaultEnvelope,
+  loadOrCreateMasterKey
+} from './crypto-vault.mjs';
 import { VaultDatabase } from './db.mjs';
 import {
   buildTrailCsv,
@@ -14,6 +20,21 @@ import {
   reverseGeocode
 } from './geo.mjs';
 import { buildSpatialIntelligence } from './intelligence.mjs';
+import {
+  buildOtpAuthUri,
+  generateBackupCodes,
+  generateTotpSecret,
+  normalizeBackupCode,
+  verifyTotpCode
+} from './mfa.mjs';
+import {
+  TENANT_ROLE_SET,
+  canAccessDevice,
+  canListAllTenantDevices,
+  getRolePermissions,
+  hasPermission,
+  normalizeTenantRole
+} from './rbac.mjs';
 import {
   generateId,
   generateToken,
@@ -325,32 +346,105 @@ export class RecoveryVaultStore {
     });
   }
 
-  createDemoDevice({ uid = 'owner-local', nowMs = Date.now() } = {}) {
+  createDemoDevice({ uid = 'owner-local', tenantId = null, nowMs = Date.now() } = {}) {
+    const cleanUid = sanitizeText(uid, 64) || 'owner-local';
+    const resolved = this.resolveDevicePlacement({ uid: cleanUid, tenantId });
     const deviceId = generateId('dev_');
     const geofenceId = generateId('gf_');
     this.insertDemoDeviceTx({
       deviceId,
       geofenceId,
-      uid: sanitizeText(uid, 64) || 'owner-local',
+      uid: cleanUid,
       nowMs
     });
-    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), nowMs);
+    this.db.db
+      .prepare('UPDATE devices SET tenant_id = ?, vault_id = ? WHERE id = ?')
+      .run(resolved.tenantId, resolved.vaultId, deviceId);
+    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), nowMs, { actorUserId: cleanUid });
   }
 
-  /* ---------- Owner User Accounts ---------- */
-  formatUserRow(row) {
+  resolveDevicePlacement({ uid, tenantId = null }) {
+    const vaultRow = uid ? this.getUserVaultRow(uid) : null;
+    let resolvedTenantId = sanitizeText(tenantId, 64);
+    if (!resolvedTenantId) {
+      if (vaultRow?.tenant_id) {
+        resolvedTenantId = vaultRow.tenant_id;
+      } else if (uid && uid !== 'owner-local') {
+        const mem = this.db.db
+          .prepare("SELECT tenant_id FROM tenant_memberships WHERE user_id = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1")
+          .get(uid);
+        resolvedTenantId = mem?.tenant_id || 'tenant-local';
+      } else {
+        resolvedTenantId = 'tenant-local';
+      }
+    }
+    return {
+      tenantId: resolvedTenantId,
+      vaultId: vaultRow?.id || null
+    };
+  }
+
+  /* ---------- Owner User Accounts, Tenants, RBAC & MFA ---------- */
+  formatUserRow(row, activeContext = null) {
     if (!row) return null;
+    const mfaRow = this.db.db.prepare('SELECT enabled, verified_at FROM user_mfa WHERE user_id = ?').get(row.id);
+    const ctx = activeContext || this.resolveUserActiveTenant(row.id);
     return {
       id: row.id,
       username: row.username,
       email: row.email || null,
       displayName: row.display_name || null,
-      role: row.role,
+      role: ctx?.role || normalizeTenantRole(row.role, 'device_owner'),
+      tenantId: ctx?.tenantId || null,
+      tenantName: ctx?.tenantName || null,
+      tenantTier: ctx?.tenantTier || null,
+      permissions: ctx ? getRolePermissions(ctx.role) : [],
+      vaultId: ctx?.vaultId || this.getUserVaultRow(row.id)?.id || null,
+      mfaEnabled: Boolean(mfaRow?.enabled),
+      mfaVerifiedAt: mfaRow?.verified_at || null,
       createdAt: row.created_at
     };
   }
 
-  async registerOwnerUser({ username, email, displayName, identifier, password } = {}) {
+  resolveUserActiveTenant(userId, preferredTenantId = null) {
+    if (!userId) return null;
+    const vaultRow = this.getUserVaultRow(userId);
+    let memRow = null;
+    if (preferredTenantId) {
+      memRow = this.db.db
+        .prepare(
+          `SELECT m.tenant_id AS tenantId, m.role, t.name AS tenantName, t.tier AS tenantTier, t.slug AS tenantSlug
+           FROM tenant_memberships m
+           JOIN tenants t ON t.id = m.tenant_id
+           WHERE m.user_id = ? AND m.tenant_id = ? AND m.status = 'active'
+           LIMIT 1`
+        )
+        .get(userId, preferredTenantId);
+    }
+    if (!memRow) {
+      memRow = this.db.db
+        .prepare(
+          `SELECT m.tenant_id AS tenantId, m.role, t.name AS tenantName, t.tier AS tenantTier, t.slug AS tenantSlug
+           FROM tenant_memberships m
+           JOIN tenants t ON t.id = m.tenant_id
+           WHERE m.user_id = ? AND m.status = 'active'
+           ORDER BY CASE WHEN t.owner_user_id = ? THEN 0 ELSE 1 END, m.created_at ASC
+           LIMIT 1`
+        )
+        .get(userId, userId);
+    }
+    if (!memRow) return null;
+    return {
+      tenantId: memRow.tenantId,
+      tenantName: memRow.tenantName,
+      tenantTier: memRow.tenantTier,
+      tenantSlug: memRow.tenantSlug,
+      role: normalizeTenantRole(memRow.role),
+      vaultId: vaultRow?.id || null
+    };
+  }
+
+  async registerOwnerUser({ username, email, displayName, identifier, password, tenantName } = {}) {
     const rawPrimary = sanitizeText(username || identifier || email, 120).toLowerCase();
     const rawEmail = sanitizeText(email, 120).toLowerCase();
     const isValidEmail = (val) => /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/.test(val);
@@ -394,20 +488,107 @@ export class RecoveryVaultStore {
     }
 
     const userId = generateId('usr_');
+    const tenantId = generateId('ten_');
+    const membershipId = generateId('mem_');
+    const vaultId = generateId('vlt_');
     const passwordHash = await hashSecret(password);
     const createdAt = new Date().toISOString();
 
-    this.db.db
-      .prepare('INSERT INTO users (id, username, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(userId, cleanUser, cleanEmail, cleanDisplayName, passwordHash, 'owner', createdAt);
+    const cleanTenantName =
+      sanitizeText(tenantName, 64) || `${cleanDisplayName || cleanUser}'s Private Vault`;
+    const slugBase = cleanUser.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'vault';
+    const tenantSlug = `${slugBase}-${crypto.randomBytes(3).toString('hex')}`;
 
+    const vaultKeys = this.cryptoVault.provisionIndividualVaultKeys({
+      vaultId,
+      userId,
+      tenantId,
+      keyVersion: 1
+    });
+    const initialProfileEnc = this.cryptoVault.encryptForUserVault(
+      { dek: vaultKeys.dek, tenantId, userId, vaultId, recordScope: 'profile' },
+      {
+        fullName: cleanDisplayName || '',
+        recoveryEmail: cleanEmail || '',
+        recoveryPhone: '',
+        emergencyContactName: '',
+        emergencyContactPhone: '',
+        medicalSafetyNote: '',
+        homeDistrict: ''
+      }
+    );
+
+    const totpSecret = generateTotpSecret(20);
+    const totpSecretEnc = this.cryptoVault.encryptString(totpSecret);
+    const backupCodes = generateBackupCodes(8);
+    const hashedBackupCodes = await Promise.all(
+      backupCodes.map(async (code) => ({
+        id: generateId('mbk_'),
+        hash: await hashSecret(normalizeBackupCode(code))
+      }))
+    );
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare('INSERT INTO users (id, username, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(userId, cleanUser, cleanEmail, cleanDisplayName, passwordHash, 'tenant_admin', createdAt);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO tenants (id, slug, name, tier, isolation_mode, owner_user_id, created_at, updated_at)
+           VALUES (?, ?, ?, 'personal', 'strict', ?, ?, ?)`
+        )
+        .run(tenantId, tenantSlug, cleanTenantName, userId, createdAt, createdAt);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO tenant_memberships (id, tenant_id, user_id, role, status, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, 'tenant_admin', 'active', ?, ?, ?)`
+        )
+        .run(membershipId, tenantId, userId, userId, createdAt, createdAt);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO user_vaults (
+             id, user_id, tenant_id, key_version, dek_wrapped, x25519_public_key, x25519_private_key_wrapped, profile_enc, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          vaultId,
+          userId,
+          tenantId,
+          1,
+          vaultKeys.dekWrapped,
+          vaultKeys.x25519PublicKey,
+          vaultKeys.x25519PrivateKeyWrapped,
+          initialProfileEnc,
+          createdAt,
+          createdAt
+        );
+
+      this.db.db
+        .prepare(
+          `INSERT INTO user_mfa (user_id, totp_secret_enc, enabled, verified_at, last_used_step, created_at, updated_at)
+           VALUES (?, ?, 0, NULL, NULL, ?, ?)`
+        )
+        .run(userId, totpSecretEnc, createdAt, createdAt);
+
+      const insertCode = this.db.db.prepare(
+        'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+      );
+      for (const item of hashedBackupCodes) {
+        insertCode.run(item.id, userId, item.hash, createdAt);
+      }
+    });
+
+    const user = this.getUserById(userId, tenantId);
     return {
-      id: userId,
-      username: cleanUser,
-      email: cleanEmail,
-      displayName: cleanDisplayName,
-      role: 'owner',
-      createdAt
+      ...user,
+      mfaSetup: {
+        secretBase32: totpSecret,
+        otpauthUri: buildOtpAuthUri({ secret: totpSecret, accountName: cleanEmail || cleanUser }),
+        backupCodes
+      }
     };
   }
 
@@ -425,14 +606,618 @@ export class RecoveryVaultStore {
     return this.formatUserRow(row);
   }
 
-  getUserById(userId) {
+  async verifyUserMfa(userId, candidateCode, { nowMs = Date.now() } = {}) {
+    const mfaRow = this.db.db.prepare('SELECT * FROM user_mfa WHERE user_id = ?').get(userId);
+    if (!mfaRow) {
+      return { valid: false, reason: 'MFA_NOT_CONFIGURED' };
+    }
+    const secret = this.cryptoVault.decryptString(mfaRow.totp_secret_enc);
+    const totpRes = verifyTotpCode(secret, candidateCode, {
+      timestampMs: nowMs,
+      lastUsedStep: mfaRow.last_used_step
+    });
+    if (totpRes.replayed) {
+      return { valid: false, reason: 'MFA_CODE_REPLAYED' };
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    if (totpRes.valid) {
+      this.db.db
+        .prepare(
+          `UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), last_used_step = ?, updated_at = ? WHERE user_id = ?`
+        )
+        .run(nowIso, totpRes.matchedStep, nowIso, userId);
+      return { valid: true, method: 'totp' };
+    }
+
+    const normalizedBackup = normalizeBackupCode(candidateCode);
+    if (normalizedBackup.length >= 8) {
+      const candidates = this.db.db
+        .prepare('SELECT id, code_hash FROM mfa_backup_codes WHERE user_id = ? AND used_at IS NULL')
+        .all(userId);
+      for (const item of candidates) {
+        const match = await verifySecret(normalizedBackup, item.code_hash);
+        if (match) {
+          const upd = this.db.db
+            .prepare('UPDATE mfa_backup_codes SET used_at = ? WHERE id = ? AND used_at IS NULL')
+            .run(nowIso, item.id);
+          if (upd.changes === 1) {
+            this.db.db
+              .prepare(
+                'UPDATE user_mfa SET enabled = 1, verified_at = COALESCE(verified_at, ?), updated_at = ? WHERE user_id = ?'
+              )
+              .run(nowIso, nowIso, userId);
+            const remaining = this.db.db
+              .prepare('SELECT COUNT(*) AS c FROM mfa_backup_codes WHERE user_id = ? AND used_at IS NULL')
+              .get(userId).c;
+            return { valid: true, method: 'backup_code', remainingBackupCodes: remaining };
+          }
+        }
+      }
+    }
+
+    return { valid: false, reason: 'INVALID_MFA_CODE' };
+  }
+
+  getMfaStatus(userId) {
+    const mfaRow = this.db.db.prepare('SELECT enabled, verified_at, updated_at FROM user_mfa WHERE user_id = ?').get(userId);
+    const remaining = this.db.db
+      .prepare('SELECT COUNT(*) AS c FROM mfa_backup_codes WHERE user_id = ? AND used_at IS NULL')
+      .get(userId).c;
+    return {
+      enabled: Boolean(mfaRow?.enabled),
+      verifiedAt: mfaRow?.verified_at || null,
+      updatedAt: mfaRow?.updated_at || null,
+      remainingBackupCodes: remaining
+    };
+  }
+
+  async rotateUserMfa(userId) {
+    const user = this.getUserById(userId);
+    if (!user) {
+      throw new StoreError('User not found.', 404, 'USER_NOT_FOUND');
+    }
+    const totpSecret = generateTotpSecret(20);
+    const totpSecretEnc = this.cryptoVault.encryptString(totpSecret);
+    const backupCodes = generateBackupCodes(8);
+    const hashedCodes = await Promise.all(
+      backupCodes.map(async (code) => ({
+        id: generateId('mbk_'),
+        hash: await hashSecret(normalizeBackupCode(code))
+      }))
+    );
+    const nowIso = new Date().toISOString();
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO user_mfa (user_id, totp_secret_enc, enabled, verified_at, last_used_step, created_at, updated_at)
+           VALUES (?, ?, 1, ?, NULL, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             totp_secret_enc = excluded.totp_secret_enc,
+             enabled = 1,
+             last_used_step = NULL,
+             updated_at = excluded.updated_at`
+        )
+        .run(userId, totpSecretEnc, nowIso, nowIso, nowIso);
+
+      this.db.db.prepare('DELETE FROM mfa_backup_codes WHERE user_id = ?').run(userId);
+      const insertCode = this.db.db.prepare(
+        'INSERT INTO mfa_backup_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+      );
+      for (const item of hashedCodes) {
+        insertCode.run(item.id, userId, item.hash, nowIso);
+      }
+    });
+
+    return {
+      secretBase32: totpSecret,
+      otpauthUri: buildOtpAuthUri({ secret: totpSecret, accountName: user.email || user.username }),
+      backupCodes,
+      rotatedAt: nowIso
+    };
+  }
+
+  getUserById(userId, preferredTenantId = null) {
     if (!userId || typeof userId !== 'string') return null;
     const row = this.db.db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-    return this.formatUserRow(row);
+    if (!row) return null;
+    const ctx = this.resolveUserActiveTenant(row.id, preferredTenantId);
+    return this.formatUserRow(row, ctx);
   }
 
   hasRegisteredUsers() {
     return this.db.db.prepare('SELECT COUNT(*) AS c FROM users').get().c > 0;
+  }
+
+  /* ---------- Multi-Tenant Workspaces & RBAC Memberships ---------- */
+  listUserTenants(userId) {
+    return this.db.db
+      .prepare(
+        `SELECT t.id AS tenantId, t.slug, t.name, t.tier, t.isolation_mode AS isolationMode,
+                t.owner_user_id AS ownerUserId, m.role, m.created_at AS joinedAt,
+                (SELECT COUNT(*) FROM tenant_memberships m2 WHERE m2.tenant_id = t.id AND m2.status = 'active') AS memberCount,
+                (SELECT COUNT(*) FROM devices d WHERE d.tenant_id = t.id) AS deviceCount
+         FROM tenant_memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.user_id = ? AND m.status = 'active'
+         ORDER BY m.created_at ASC`
+      )
+      .all(userId)
+      .map((row) => ({
+        ...row,
+        role: normalizeTenantRole(row.role),
+        permissions: getRolePermissions(row.role),
+        isOwner: row.ownerUserId === userId
+      }));
+  }
+
+  getUserTenantMembership(userId, tenantId) {
+    if (!userId || !tenantId) return null;
+    const row = this.db.db
+      .prepare(
+        `SELECT m.tenant_id AS tenantId, m.role, t.name AS tenantName, t.tier AS tenantTier, t.slug AS tenantSlug
+         FROM tenant_memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.user_id = ? AND m.tenant_id = ? AND m.status = 'active'`
+      )
+      .get(userId, tenantId);
+    if (!row) return null;
+    const role = normalizeTenantRole(row.role);
+    return {
+      ...row,
+      role,
+      permissions: getRolePermissions(role)
+    };
+  }
+
+  createTenant(creatorUserId, { name, tier = 'organization' } = {}) {
+    const user = this.getUserById(creatorUserId);
+    if (!user) {
+      throw new StoreError('User not found.', 404, 'USER_NOT_FOUND');
+    }
+    const cleanName = sanitizeText(name, 64);
+    if (!cleanName || cleanName.length < 2) {
+      throw new StoreError('Workspace/tenant name must be at least 2 characters.', 400, 'INVALID_TENANT_NAME');
+    }
+    const cleanTier = tier === 'personal' ? 'personal' : 'organization';
+    const tenantId = generateId('ten_');
+    const membershipId = generateId('mem_');
+    const slugBase = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'org';
+    const slug = `${slugBase}-${crypto.randomBytes(3).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO tenants (id, slug, name, tier, isolation_mode, owner_user_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'strict', ?, ?, ?)`
+        )
+        .run(tenantId, slug, cleanName, cleanTier, creatorUserId, nowIso, nowIso);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO tenant_memberships (id, tenant_id, user_id, role, status, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, 'tenant_admin', 'active', ?, ?, ?)`
+        )
+        .run(membershipId, tenantId, creatorUserId, creatorUserId, nowIso, nowIso);
+    });
+
+    return {
+      tenantId,
+      slug,
+      name: cleanName,
+      tier: cleanTier,
+      isolationMode: 'strict',
+      role: 'tenant_admin',
+      permissions: getRolePermissions('tenant_admin'),
+      createdAt: nowIso
+    };
+  }
+
+  listTenantMembers(tenantId, actorUserId) {
+    const actorMembership = this.getUserTenantMembership(actorUserId, tenantId);
+    if (!actorMembership) {
+      throw new StoreError('Access denied: not a member of this tenant.', 403, 'CROSS_TENANT_FORBIDDEN');
+    }
+    return this.db.db
+      .prepare(
+        `SELECT m.user_id AS userId, u.username, u.display_name AS displayName, m.role, m.status, m.created_at AS joinedAt
+         FROM tenant_memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.tenant_id = ? AND m.status = 'active'
+         ORDER BY m.created_at ASC`
+      )
+      .all(tenantId)
+      .map((m) => ({
+        ...m,
+        role: normalizeTenantRole(m.role),
+        permissions: getRolePermissions(m.role)
+      }));
+  }
+
+  addOrUpdateTenantMember(tenantId, actorUserId, { identifier, role = 'device_owner' } = {}) {
+    const actorMembership = this.getUserTenantMembership(actorUserId, tenantId);
+    if (!actorMembership || !hasPermission(actorMembership.role, 'members:manage')) {
+      throw new StoreError('Access denied: tenant_admin role required to manage members.', 403, 'RBAC_FORBIDDEN');
+    }
+
+    const cleanRole = String(role || '').trim().toLowerCase();
+    if (!TENANT_ROLE_SET.has(cleanRole)) {
+      throw new StoreError(`Invalid RBAC role "${role}".`, 400, 'INVALID_ROLE');
+    }
+
+    const cleanLogin = sanitizeText(identifier, 120).toLowerCase();
+    const targetUser = this.db.db
+      .prepare('SELECT id, username, display_name FROM users WHERE username = ? OR email = ? LIMIT 1')
+      .get(cleanLogin, cleanLogin);
+    if (!targetUser) {
+      throw new StoreError('Target user account not found.', 404, 'USER_NOT_FOUND');
+    }
+
+    const existing = this.db.db
+      .prepare('SELECT id, role FROM tenant_memberships WHERE tenant_id = ? AND user_id = ?')
+      .get(tenantId, targetUser.id);
+    if (existing && existing.role === 'tenant_admin' && cleanRole !== 'tenant_admin') {
+      const adminCount = this.db.db
+        .prepare("SELECT COUNT(*) AS c FROM tenant_memberships WHERE tenant_id = ? AND role = 'tenant_admin' AND status = 'active'")
+        .get(tenantId).c;
+      if (adminCount <= 1) {
+        throw new StoreError('Cannot demote the last tenant_admin of a workspace.', 409, 'LAST_ADMIN_REQUIRED');
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    if (existing) {
+      this.db.db
+        .prepare("UPDATE tenant_memberships SET role = ?, status = 'active', updated_at = ? WHERE id = ?")
+        .run(cleanRole, nowIso, existing.id);
+    } else {
+      this.db.db
+        .prepare(
+          `INSERT INTO tenant_memberships (id, tenant_id, user_id, role, status, invited_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`
+        )
+        .run(generateId('mem_'), tenantId, targetUser.id, cleanRole, actorUserId, nowIso, nowIso);
+    }
+
+    return {
+      tenantId,
+      userId: targetUser.id,
+      username: targetUser.username,
+      displayName: targetUser.display_name || null,
+      role: cleanRole,
+      permissions: getRolePermissions(cleanRole)
+    };
+  }
+
+  removeTenantMember(tenantId, actorUserId, targetUserId) {
+    const actorMembership = this.getUserTenantMembership(actorUserId, tenantId);
+    if (!actorMembership || !hasPermission(actorMembership.role, 'members:manage')) {
+      throw new StoreError('Access denied: tenant_admin role required to remove members.', 403, 'RBAC_FORBIDDEN');
+    }
+    const target = this.db.db
+      .prepare('SELECT id, role FROM tenant_memberships WHERE tenant_id = ? AND user_id = ?')
+      .get(tenantId, targetUserId);
+    if (!target) {
+      throw new StoreError('Tenant membership not found.', 404, 'MEMBERSHIP_NOT_FOUND');
+    }
+    if (target.role === 'tenant_admin') {
+      const adminCount = this.db.db
+        .prepare("SELECT COUNT(*) AS c FROM tenant_memberships WHERE tenant_id = ? AND role = 'tenant_admin' AND status = 'active'")
+        .get(tenantId).c;
+      if (adminCount <= 1) {
+        throw new StoreError('Cannot remove the last tenant_admin of a workspace.', 409, 'LAST_ADMIN_REQUIRED');
+      }
+    }
+    this.db.db.prepare('DELETE FROM tenant_memberships WHERE id = ?').run(target.id);
+    return { removed: true, tenantId, userId: targetUserId };
+  }
+
+  /* ---------- Individual Encrypted Personal Vaults ---------- */
+  getUserVaultRow(userId) {
+    if (!userId) return null;
+    return this.db.db.prepare('SELECT * FROM user_vaults WHERE user_id = ?').get(userId) || null;
+  }
+
+  getUserVaultRowById(vaultId) {
+    if (!vaultId) return null;
+    return this.db.db.prepare('SELECT * FROM user_vaults WHERE id = ?').get(vaultId) || null;
+  }
+
+  unwrapVaultContextByUserId(userId) {
+    const vRow = this.getUserVaultRow(userId);
+    if (!vRow) return null;
+    const dek = this.cryptoVault.unwrapUserVaultDek({
+      vaultId: vRow.id,
+      userId: vRow.user_id,
+      tenantId: vRow.tenant_id,
+      keyVersion: vRow.key_version,
+      dekWrapped: vRow.dek_wrapped
+    });
+    return {
+      vaultId: vRow.id,
+      userId: vRow.user_id,
+      tenantId: vRow.tenant_id,
+      keyVersion: vRow.key_version,
+      x25519PublicKey: vRow.x25519_public_key,
+      x25519PrivateKeyWrapped: vRow.x25519_private_key_wrapped,
+      dek,
+      row: vRow
+    };
+  }
+
+  getPersonalVault(ownerUserId) {
+    const ctx = this.unwrapVaultContextByUserId(ownerUserId);
+    if (!ctx) {
+      throw new StoreError('Individual encrypted vault not found for this account.', 404, 'VAULT_NOT_FOUND');
+    }
+    const profile = ctx.row.profile_enc
+      ? this.cryptoVault.decryptForUserVault(
+          { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: 'profile' },
+          ctx.row.profile_enc
+        )
+      : {};
+
+    const entryRows = this.db.db
+      .prepare('SELECT * FROM personal_vault_entries WHERE vault_id = ? AND user_id = ? ORDER BY updated_at DESC')
+      .all(ctx.vaultId, ownerUserId);
+
+    const entries = entryRows.map((e) => {
+      const dec = this.cryptoVault.decryptForUserVault(
+        { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: `entry:${e.id}` },
+        e.payload_enc
+      );
+      return {
+        id: e.id,
+        category: e.category,
+        title: dec.title,
+        secretValue: dec.secretValue,
+        notes: dec.notes || '',
+        createdAt: e.created_at,
+        updatedAt: e.updated_at
+      };
+    });
+
+    return {
+      vaultId: ctx.vaultId,
+      userId: ctx.userId,
+      tenantId: ctx.tenantId,
+      keyVersion: ctx.keyVersion,
+      x25519PublicKey: ctx.x25519PublicKey,
+      profile,
+      entries,
+      createdAt: ctx.row.created_at,
+      updatedAt: ctx.row.updated_at
+    };
+  }
+
+  updatePersonalVaultProfile(ownerUserId, updates = {}) {
+    const ctx = this.unwrapVaultContextByUserId(ownerUserId);
+    if (!ctx) {
+      throw new StoreError('Individual encrypted vault not found.', 404, 'VAULT_NOT_FOUND');
+    }
+    const existing = ctx.row.profile_enc
+      ? this.cryptoVault.decryptForUserVault(
+          { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: 'profile' },
+          ctx.row.profile_enc
+        )
+      : {};
+
+    const nextProfile = {
+      fullName: updates.fullName !== undefined ? sanitizeText(updates.fullName, 80) : (existing.fullName || ''),
+      recoveryEmail: updates.recoveryEmail !== undefined ? sanitizeText(updates.recoveryEmail, 120) : (existing.recoveryEmail || ''),
+      recoveryPhone: updates.recoveryPhone !== undefined ? sanitizeText(updates.recoveryPhone, 40) : (existing.recoveryPhone || ''),
+      emergencyContactName: updates.emergencyContactName !== undefined ? sanitizeText(updates.emergencyContactName, 80) : (existing.emergencyContactName || ''),
+      emergencyContactPhone: updates.emergencyContactPhone !== undefined ? sanitizeText(updates.emergencyContactPhone, 40) : (existing.emergencyContactPhone || ''),
+      medicalSafetyNote: updates.medicalSafetyNote !== undefined ? sanitizeText(updates.medicalSafetyNote, 240) : (existing.medicalSafetyNote || ''),
+      homeDistrict: updates.homeDistrict !== undefined ? sanitizeText(updates.homeDistrict, 80) : (existing.homeDistrict || '')
+    };
+
+    const profileEnc = this.cryptoVault.encryptForUserVault(
+      { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: 'profile' },
+      nextProfile
+    );
+    const nowIso = new Date().toISOString();
+    this.db.db
+      .prepare('UPDATE user_vaults SET profile_enc = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(profileEnc, nowIso, ctx.vaultId, ownerUserId);
+
+    return this.getPersonalVault(ownerUserId);
+  }
+
+  addPersonalVaultEntry(ownerUserId, { category = 'note', title, secretValue, notes = '' } = {}) {
+    const ctx = this.unwrapVaultContextByUserId(ownerUserId);
+    if (!ctx) {
+      throw new StoreError('Individual encrypted vault not found.', 404, 'VAULT_NOT_FOUND');
+    }
+    const allowedCats = new Set(['identity', 'device_proof', 'emergency_contact', 'recovery_key', 'note']);
+    const cleanCat = allowedCats.has(category) ? category : 'note';
+    const cleanTitle = sanitizeText(title, 80);
+    const cleanSecret = sanitizeText(secretValue, 400);
+    const cleanNotes = sanitizeText(notes, 400);
+    if (!cleanTitle || !cleanSecret) {
+      throw new StoreError('Entry title and secretValue are required.', 400, 'INVALID_VAULT_ENTRY');
+    }
+
+    const entryId = generateId('pve_');
+    const nowIso = new Date().toISOString();
+    const payloadEnc = this.cryptoVault.encryptForUserVault(
+      { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: `entry:${entryId}` },
+      { title: cleanTitle, secretValue: cleanSecret, notes: cleanNotes }
+    );
+
+    this.db.db
+      .prepare(
+        `INSERT INTO personal_vault_entries (id, vault_id, user_id, tenant_id, category, payload_enc, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(entryId, ctx.vaultId, ownerUserId, ctx.tenantId, cleanCat, payloadEnc, nowIso, nowIso);
+
+    return this.getPersonalVault(ownerUserId);
+  }
+
+  deletePersonalVaultEntry(ownerUserId, entryId) {
+    const res = this.db.db
+      .prepare('DELETE FROM personal_vault_entries WHERE id = ? AND user_id = ?')
+      .run(entryId, ownerUserId);
+    if (!res.changes) {
+      throw new StoreError('Vault entry not found.', 404, 'VAULT_ENTRY_NOT_FOUND');
+    }
+    return this.getPersonalVault(ownerUserId);
+  }
+
+  rotatePersonalUserVault(ownerUserId) {
+    const oldCtx = this.unwrapVaultContextByUserId(ownerUserId);
+    if (!oldCtx) {
+      throw new StoreError('Individual encrypted vault not found.', 404, 'VAULT_NOT_FOUND');
+    }
+    const nextKeyVersion = oldCtx.keyVersion + 1;
+    const newKeys = this.cryptoVault.provisionIndividualVaultKeys({
+      vaultId: oldCtx.vaultId,
+      userId: oldCtx.userId,
+      tenantId: oldCtx.tenantId,
+      keyVersion: nextKeyVersion
+    });
+    const nowIso = new Date().toISOString();
+    let reEncryptedItems = 0;
+
+    this.db.runInTransaction(() => {
+      let nextProfileEnc = null;
+      if (oldCtx.row.profile_enc) {
+        const decProfile = this.cryptoVault.decryptForUserVault(
+          { dek: oldCtx.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: 'profile' },
+          oldCtx.row.profile_enc
+        );
+        nextProfileEnc = this.cryptoVault.encryptForUserVault(
+          { dek: newKeys.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: 'profile' },
+          decProfile
+        );
+        reEncryptedItems += 1;
+      }
+
+      const entries = this.db.db
+        .prepare('SELECT id, payload_enc FROM personal_vault_entries WHERE vault_id = ? AND user_id = ?')
+        .all(oldCtx.vaultId, ownerUserId);
+      const updEntry = this.db.db.prepare('UPDATE personal_vault_entries SET payload_enc = ?, updated_at = ? WHERE id = ?');
+      for (const e of entries) {
+        const scope = `entry:${e.id}`;
+        const dec = this.cryptoVault.decryptForUserVault(
+          { dek: oldCtx.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: scope },
+          e.payload_enc
+        );
+        const reEnc = this.cryptoVault.encryptForUserVault(
+          { dek: newKeys.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: scope },
+          dec
+        );
+        updEntry.run(reEnc, nowIso, e.id);
+        reEncryptedItems += 1;
+      }
+
+      const ptRows = this.db.db
+        .prepare(
+          `SELECT lp.seq, lp.payload_enc
+           FROM location_points lp
+           JOIN devices d ON d.id = lp.device_id
+           WHERE d.vault_id = ?`
+        )
+        .all(oldCtx.vaultId);
+      const updPt = this.db.db.prepare('UPDATE location_points SET payload_enc = ? WHERE seq = ?');
+      for (const pt of ptRows) {
+        if (!isUserVaultEnvelope(pt.payload_enc)) continue;
+        const decPt = this.cryptoVault.decryptForUserVault(
+          { dek: oldCtx.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: 'loc' },
+          pt.payload_enc
+        );
+        const rePt = this.cryptoVault.encryptForUserVault(
+          { dek: newKeys.dek, tenantId: oldCtx.tenantId, userId: oldCtx.userId, vaultId: oldCtx.vaultId, recordScope: 'loc' },
+          decPt
+        );
+        updPt.run(rePt, pt.seq);
+        reEncryptedItems += 1;
+      }
+
+      const frRows = this.db.db
+        .prepare(
+          `SELECT fr.seq, fr.payload_enc
+           FROM finder_reports fr
+           JOIN devices d ON d.id = fr.device_id
+           WHERE d.vault_id = ?`
+        )
+        .all(oldCtx.vaultId);
+      const updFr = this.db.db.prepare('UPDATE finder_reports SET payload_enc = ? WHERE seq = ?');
+      for (const fr of frRows) {
+        if (!isSealedBoxEnvelope(fr.payload_enc)) continue;
+        const decFr = this.cryptoVault.unsealForUserVault(
+          {
+            dek: oldCtx.dek,
+            tenantId: oldCtx.tenantId,
+            userId: oldCtx.userId,
+            vaultId: oldCtx.vaultId,
+            keyVersion: oldCtx.keyVersion,
+            x25519PrivateKeyWrapped: oldCtx.x25519PrivateKeyWrapped,
+            recordScope: 'finder_report'
+          },
+          fr.payload_enc
+        );
+        const reSealed = this.cryptoVault.sealForVaultPublicKey(
+          { vaultId: oldCtx.vaultId, recipientPublicKeyB64: newKeys.x25519PublicKey, recordScope: 'finder_report' },
+          decFr
+        );
+        updFr.run(reSealed, fr.seq);
+        reEncryptedItems += 1;
+      }
+
+      const pubRows = this.db.db
+        .prepare('SELECT seq, payload_enc FROM public_lost_reports WHERE matched_vault_id = ?')
+        .all(oldCtx.vaultId);
+      const updPub = this.db.db.prepare('UPDATE public_lost_reports SET payload_enc = ?, updated_at = ? WHERE seq = ?');
+      for (const pr of pubRows) {
+        if (!isSealedBoxEnvelope(pr.payload_enc)) continue;
+        const decPr = this.cryptoVault.unsealForUserVault(
+          {
+            dek: oldCtx.dek,
+            tenantId: oldCtx.tenantId,
+            userId: oldCtx.userId,
+            vaultId: oldCtx.vaultId,
+            keyVersion: oldCtx.keyVersion,
+            x25519PrivateKeyWrapped: oldCtx.x25519PrivateKeyWrapped,
+            recordScope: 'public_report'
+          },
+          pr.payload_enc
+        );
+        const rePub = this.cryptoVault.sealForVaultPublicKey(
+          { vaultId: oldCtx.vaultId, recipientPublicKeyB64: newKeys.x25519PublicKey, recordScope: 'public_report' },
+          decPr
+        );
+        updPub.run(rePub, nowIso, pr.seq);
+        reEncryptedItems += 1;
+      }
+
+      this.db.db
+        .prepare(
+          `UPDATE user_vaults
+           SET key_version = ?, dek_wrapped = ?, x25519_public_key = ?, x25519_private_key_wrapped = ?, profile_enc = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          nextKeyVersion,
+          newKeys.dekWrapped,
+          newKeys.x25519PublicKey,
+          newKeys.x25519PrivateKeyWrapped,
+          nextProfileEnc,
+          nowIso,
+          oldCtx.vaultId
+        );
+    });
+
+    return {
+      rotated: true,
+      vaultId: oldCtx.vaultId,
+      keyVersion: nextKeyVersion,
+      x25519PublicKey: newKeys.x25519PublicKey,
+      reEncryptedItems,
+      rotatedAt: nowIso
+    };
   }
 
   /* ---------- Audit, Anomalies, Retention ---------- */
@@ -507,13 +1292,28 @@ export class RecoveryVaultStore {
     return Number(expired.changes || 0);
   }
 
-  getDeviceRowOrThrow(deviceId, ownerUid = null) {
+  getDeviceRowOrThrow(deviceId, scopeOrUid = null) {
     const row = this.db.db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId);
     if (!row) {
       throw new StoreError('Device not found.', 404, 'DEVICE_NOT_FOUND');
     }
-    if (ownerUid && row.uid !== ownerUid) {
-      throw new StoreError('Access denied: device belongs to another account.', 403, 'FORBIDDEN');
+    if (typeof scopeOrUid === 'string') {
+      if (row.uid !== scopeOrUid) {
+        throw new StoreError('Access denied: device belongs to another account.', 403, 'FORBIDDEN');
+      }
+      return row;
+    }
+    if (scopeOrUid && typeof scopeOrUid === 'object') {
+      if (scopeOrUid.tenantId && row.tenant_id !== scopeOrUid.tenantId) {
+        throw new StoreError('Access denied: cross-tenant device access blocked.', 403, 'CROSS_TENANT_FORBIDDEN');
+      }
+      if (scopeOrUid.role) {
+        if (!canAccessDevice({ role: scopeOrUid.role, userId: scopeOrUid.userId }, row, scopeOrUid.action || 'read')) {
+          throw new StoreError('Access denied: insufficient RBAC role permissions.', 403, 'RBAC_FORBIDDEN');
+        }
+      } else if (scopeOrUid.userId && row.uid !== scopeOrUid.userId) {
+        throw new StoreError('Access denied: device belongs to another account.', 403, 'FORBIDDEN');
+      }
     }
     return row;
   }
@@ -555,8 +1355,34 @@ export class RecoveryVaultStore {
     return 'online';
   }
 
-  decodeLocationPoint(ptRow) {
-    const secret = this.cryptoVault.decryptJson(ptRow.payload_enc);
+  encryptLocationForDevice(row, locationObj) {
+    if (row?.vault_id) {
+      const ctx = this.unwrapVaultContextByUserId(row.uid);
+      if (ctx && ctx.vaultId === row.vault_id) {
+        return this.cryptoVault.encryptForUserVault(
+          { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: 'loc' },
+          locationObj
+        );
+      }
+    }
+    return this.cryptoVault.encryptJson(locationObj);
+  }
+
+  decodeLocationPoint(ptRow, deviceRow = null, cachedVaultCtx = null) {
+    let secret;
+    if (isUserVaultEnvelope(ptRow.payload_enc)) {
+      const ownerRow = deviceRow || this.db.db.prepare('SELECT uid, vault_id FROM devices WHERE id = ?').get(ptRow.device_id);
+      const ctx = cachedVaultCtx || (ownerRow?.uid ? this.unwrapVaultContextByUserId(ownerRow.uid) : null);
+      if (!ctx) {
+        throw new StoreError('Unable to unwrap individual vault key for location point.', 500, 'VAULT_KEY_MISSING');
+      }
+      secret = this.cryptoVault.decryptForUserVault(
+        { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: 'loc' },
+        ptRow.payload_enc
+      );
+    } else {
+      secret = this.cryptoVault.decryptJson(ptRow.payload_enc);
+    }
     return {
       lat: secret.lat,
       lng: secret.lng,
@@ -572,6 +1398,58 @@ export class RecoveryVaultStore {
     };
   }
 
+  decryptDeviceFinderEnvelope(payloadEnc, row, { actorUserId = null, recordScope = 'finder_report', cachedVaultCtx = null } = {}) {
+    if (isSealedBoxEnvelope(payloadEnc)) {
+      if (actorUserId && actorUserId !== row.uid) {
+        return {
+          sealedForOwner: true,
+          finderNote: '[Sealed to device owner individual vault]',
+          contactHint: null,
+          lat: null,
+          lng: null,
+          address: null
+        };
+      }
+      const ctx = cachedVaultCtx || this.unwrapVaultContextByUserId(row.uid);
+      if (!ctx) {
+        throw new StoreError('Owner individual vault missing for sealed report.', 500, 'VAULT_KEY_MISSING');
+      }
+      return this.cryptoVault.unsealForUserVault(
+        {
+          dek: ctx.dek,
+          tenantId: ctx.tenantId,
+          userId: ctx.userId,
+          vaultId: ctx.vaultId,
+          keyVersion: ctx.keyVersion,
+          x25519PrivateKeyWrapped: ctx.x25519PrivateKeyWrapped,
+          recordScope
+        },
+        payloadEnc
+      );
+    }
+    if (isUserVaultEnvelope(payloadEnc)) {
+      if (actorUserId && actorUserId !== row.uid) {
+        return {
+          sealedForOwner: true,
+          finderNote: '[Encrypted inside device owner individual vault]',
+          contactHint: null,
+          lat: null,
+          lng: null,
+          address: null
+        };
+      }
+      const ctx = cachedVaultCtx || this.unwrapVaultContextByUserId(row.uid);
+      if (!ctx) {
+        throw new StoreError('Owner individual vault missing for encrypted report.', 500, 'VAULT_KEY_MISSING');
+      }
+      return this.cryptoVault.decryptForUserVault(
+        { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope },
+        payloadEnc
+      );
+    }
+    return this.cryptoVault.decryptJson(payloadEnc);
+  }
+
   getWebhookConfig(row) {
     if (!row.alert_webhook_url_enc) return null;
     return {
@@ -580,24 +1458,31 @@ export class RecoveryVaultStore {
     };
   }
 
-  serializeForOwner(row, nowMs = Date.now()) {
+  serializeForOwner(row, nowMs = Date.now(), { actorUserId = null } = {}) {
+    const ownerVaultCtx = row.vault_id ? this.unwrapVaultContextByUserId(row.uid) : null;
     const pointRowsDesc = this.db.db
       .prepare('SELECT * FROM location_points WHERE device_id = ? ORDER BY ts_ms DESC, seq DESC LIMIT ?')
       .all(row.id, MAX_TRAIL_POINTS);
 
-    const trail = pointRowsDesc.reverse().map((r) => this.decodeLocationPoint(r));
+    const trail = pointRowsDesc.reverse().map((r) => this.decodeLocationPoint(r, row, ownerVaultCtx));
     const lastLocation = trail.length > 0 ? trail[trail.length - 1] : null;
     const status = this.deriveDeviceStatus(row, lastLocation, nowMs);
 
     const finderRows = this.db.db
       .prepare('SELECT * FROM finder_reports WHERE device_id = ? ORDER BY seq DESC LIMIT ?')
       .all(row.id, MAX_FINDER_REPORTS);
-    const finderReports = finderRows.map((fr) => {
-      const secret = this.cryptoVault.decryptJson(fr.payload_enc);
+    const directFinderReports = finderRows.map((fr) => {
+      const secret = this.decryptDeviceFinderEnvelope(fr.payload_enc, row, {
+        actorUserId,
+        recordScope: 'finder_report',
+        cachedVaultCtx: ownerVaultCtx
+      });
       return {
         id: fr.id,
         ts: fr.ts_iso,
         status: fr.status,
+        source: 'finder_qr',
+        sealedForOwner: Boolean(secret.sealedForOwner),
         finderNote: secret.finderNote,
         contactHint: secret.contactHint || null,
         lat: secret.lat ?? null,
@@ -605,6 +1490,36 @@ export class RecoveryVaultStore {
         address: secret.address || null
       };
     });
+
+    const publicMatchedRows = this.db.db
+      .prepare('SELECT * FROM public_lost_reports WHERE matched_device_id = ? ORDER BY seq DESC LIMIT ?')
+      .all(row.id, MAX_FINDER_REPORTS);
+    const publicMatchedReports = publicMatchedRows.map((pr) => {
+      const secret = this.decryptDeviceFinderEnvelope(pr.payload_enc, row, {
+        actorUserId,
+        recordScope: 'public_report',
+        cachedVaultCtx: ownerVaultCtx
+      });
+      return {
+        id: pr.id,
+        trackingCode: pr.tracking_code,
+        ts: pr.ts_iso,
+        status: pr.status,
+        source: 'public_portal',
+        sealedForOwner: Boolean(secret.sealedForOwner),
+        finderNote: secret.finderNote,
+        contactHint: secret.contactHint || null,
+        lat: secret.lat ?? null,
+        lng: secret.lng ?? null,
+        address: secret.address || null
+      };
+    });
+
+    const finderReports = [...directFinderReports, ...publicMatchedReports]
+      .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
+      .slice(0, MAX_FINDER_REPORTS);
+
+    const recoveryTags = this.listDeviceRecoveryTags(row.id, { actorUserId, ownerVaultCtx });
 
     const auditLogs = this.db.db
       .prepare('SELECT id, ts, action, detail, prev_hash AS prevHash, entry_hash AS entryHash FROM audit_logs WHERE device_id = ? ORDER BY seq DESC LIMIT ?')
@@ -663,6 +1578,8 @@ export class RecoveryVaultStore {
       name: row.name,
       platform: row.platform,
       uid: row.uid,
+      tenantId: row.tenant_id || 'tenant-local',
+      vaultId: row.vault_id || null,
       isDemo: Boolean(row.is_demo),
       retentionMode: row.retention_mode,
       lostMode: Boolean(row.lost_mode),
@@ -671,6 +1588,15 @@ export class RecoveryVaultStore {
       ownerReturnNote: row.owner_return_note,
       beaconToken: this.cryptoVault.decryptString(row.beacon_token_enc),
       finderCode: row.finder_code,
+      publicAlert: {
+        enabled: Boolean(row.public_alert_enabled),
+        alertId: row.public_alert_id || null,
+        coarseArea: row.public_coarse_area || null,
+        category: row.public_category || 'phone',
+        rewardHint: row.public_reward_hint || null,
+        publishedAt: row.public_alert_published_at || null
+      },
+      recoveryTags,
       alertWebhookUrl: webhookConfig?.url || null,
       hasWebhookSecret: Boolean(webhookConfig?.secret),
       consent: {
@@ -700,8 +1626,11 @@ export class RecoveryVaultStore {
   }
 
   serializeForFinder(row) {
-    const count = this.db.db
+    const directCount = this.db.db
       .prepare('SELECT COUNT(*) AS c FROM finder_reports WHERE device_id = ?')
+      .get(row.id).c;
+    const publicCount = this.db.db
+      .prepare('SELECT COUNT(*) AS c FROM public_lost_reports WHERE matched_device_id = ?')
       .get(row.id).c;
     return {
       deviceLabel: row.name,
@@ -710,22 +1639,40 @@ export class RecoveryVaultStore {
       ownerReturnNote:
         row.owner_return_note ||
         'This device is registered to its owner. Please submit a drop-off location or message below.',
-      reportCount: count
+      reportCount: directCount + publicCount
     };
   }
 
   listDevices(optionsOrNowMs = {}) {
     const isNum = typeof optionsOrNowMs === 'number';
     const ownerUid = isNum ? null : (optionsOrNowMs?.ownerUid || null);
+    const tenantId = isNum ? null : (optionsOrNowMs?.tenantId || null);
+    const role = isNum ? null : (optionsOrNowMs?.role || null);
     const nowMs = isNum ? optionsOrNowMs : (optionsOrNowMs?.nowMs ?? Date.now());
-    const rows = ownerUid
-      ? this.db.db.prepare('SELECT * FROM devices WHERE uid = ? ORDER BY created_at ASC').all(ownerUid)
-      : this.db.db.prepare('SELECT * FROM devices ORDER BY created_at ASC').all();
+
+    const clauses = [];
+    const params = [];
+    if (tenantId) {
+      clauses.push('tenant_id = ?');
+      params.push(tenantId);
+      if (ownerUid && role && !canListAllTenantDevices(role)) {
+        clauses.push('uid = ?');
+        params.push(ownerUid);
+      }
+    } else if (ownerUid) {
+      clauses.push('uid = ?');
+      params.push(ownerUid);
+    }
+
+    const sql = clauses.length
+      ? `SELECT * FROM devices WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC`
+      : 'SELECT * FROM devices ORDER BY created_at ASC';
+    const rows = this.db.db.prepare(sql).all(...params);
     return rows.map((row) => {
       this.db.runInTransaction(() => {
         this.pruneRetentionTx(row.id, row.retention_mode, nowMs);
       });
-      return this.serializeForOwner(row, nowMs);
+      return this.serializeForOwner(row, nowMs, { actorUserId: ownerUid });
     });
   }
 
@@ -750,6 +1697,8 @@ export class RecoveryVaultStore {
       throw new StoreError(webhookCheck.error, 400, 'INVALID_WEBHOOK_URL');
     }
 
+    const cleanUid = sanitizeText(input.uid, 64) || 'owner-local';
+    const placement = this.resolveDevicePlacement({ uid: cleanUid, tenantId: input.tenantId || null });
     const nowIso = new Date().toISOString();
     const deviceId = generateId('dev_');
     const beaconToken = generateToken('etb_');
@@ -763,18 +1712,20 @@ export class RecoveryVaultStore {
       this.db.db
         .prepare(
           `INSERT INTO devices (
-            id, name, platform, uid, is_demo, retention_mode, lost_mode, force_offline,
+            id, name, platform, uid, tenant_id, vault_id, is_demo, retention_mode, lost_mode, force_offline,
             owner_return_note, beacon_token_hash, beacon_token_enc, finder_code,
             consent_accepted, consent_accepted_at, consent_revoked_at, consent_purpose,
             interval_seconds, alert_webhook_url_enc, alert_webhook_secret_enc,
             offline_notified, escalation_tier, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, 0, 0, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, 0, 0, ?, ?)`
         )
         .run(
           deviceId,
           name,
           platform,
-          sanitizeText(input.uid, 64) || 'owner-local',
+          cleanUid,
+          placement.tenantId,
+          placement.vaultId,
           retentionMode,
           input.lostMode ? 1 : 0,
           ownerReturnNote,
@@ -792,12 +1743,12 @@ export class RecoveryVaultStore {
       this.appendAuditTx(
         deviceId,
         'DEVICE_REGISTERED',
-        `Registered ${name} (${platform}) with AES-256-GCM encrypted SQLite vault.`,
+        `Registered ${name} (${platform}) in tenant ${placement.tenantId} with AES-256-GCM vault isolation.`,
         nowIso
       );
     });
 
-    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId));
+    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), Date.now(), { actorUserId: cleanUid });
   }
 
   async updateDeviceSettings(deviceId, updates = {}) {
@@ -948,7 +1899,7 @@ export class RecoveryVaultStore {
     const prevRow = this.db.db
       .prepare('SELECT * FROM location_points WHERE device_id = ? ORDER BY ts_ms DESC, seq DESC LIMIT 1')
       .get(deviceId);
-    const previousPoint = prevRow ? this.decodeLocationPoint(prevRow) : null;
+    const previousPoint = prevRow ? this.decodeLocationPoint(prevRow, row) : null;
 
     const nextPoint = {
       lat: telemetry.lat,
@@ -999,7 +1950,7 @@ export class RecoveryVaultStore {
         nextPoint.accuracyMeters,
         nextPoint.speedMps,
         nextPoint.headingDeg,
-        this.cryptoVault.encryptJson({ lat: telemetry.lat, lng: telemetry.lng, address })
+        this.encryptLocationForDevice(row, { lat: telemetry.lat, lng: telemetry.lng, address })
       );
 
     this.db.db
@@ -1143,7 +2094,8 @@ export class RecoveryVaultStore {
   }
 
   queryTrail(deviceId, { fromMs = null, toMs = null, eventType = null, limit = 100 } = {}) {
-    this.getDeviceRowOrThrow(deviceId);
+    const row = this.getDeviceRowOrThrow(deviceId);
+    const ownerVaultCtx = row.vault_id ? this.unwrapVaultContextByUserId(row.uid) : null;
     const clauses = ['device_id = ?'];
     const params = [deviceId];
 
@@ -1167,7 +2119,7 @@ export class RecoveryVaultStore {
       .prepare(`SELECT * FROM location_points WHERE ${clauses.join(' AND ')} ORDER BY ts_ms DESC, seq DESC LIMIT ?`)
       .all(...params);
 
-    return rows.reverse().map((r) => this.decodeLocationPoint(r));
+    return rows.reverse().map((r) => this.decodeLocationPoint(r, row, ownerVaultCtx));
   }
 
   /* ---------- Bidirectional Device Commands ---------- */
@@ -1500,6 +2452,7 @@ export class RecoveryVaultStore {
       const points = this.db.db.prepare('SELECT seq, payload_enc FROM location_points').all();
       const updPt = this.db.db.prepare('UPDATE location_points SET payload_enc = ? WHERE seq = ?');
       for (const pt of points) {
+        if (isUserVaultEnvelope(pt.payload_enc)) continue;
         updPt.run(this.cryptoVault.reEncryptEnvelope(pt.payload_enc, nextVault), pt.seq);
         reEncryptedRows += 1;
       }
@@ -1507,6 +2460,7 @@ export class RecoveryVaultStore {
       const reports = this.db.db.prepare('SELECT seq, payload_enc FROM finder_reports').all();
       const updRep = this.db.db.prepare('UPDATE finder_reports SET payload_enc = ? WHERE seq = ?');
       for (const r of reports) {
+        if (isSealedBoxEnvelope(r.payload_enc) || isUserVaultEnvelope(r.payload_enc)) continue;
         updRep.run(this.cryptoVault.reEncryptEnvelope(r.payload_enc, nextVault), r.seq);
         reEncryptedRows += 1;
       }
@@ -1519,6 +2473,42 @@ export class RecoveryVaultStore {
           this.cryptoVault.reEncryptEnvelope(w.secret_enc, nextVault),
           w.id
         );
+        reEncryptedRows += 1;
+      }
+
+      const pubReports = this.db.db.prepare('SELECT seq, payload_enc FROM public_lost_reports').all();
+      const updPub = this.db.db.prepare('UPDATE public_lost_reports SET payload_enc = ? WHERE seq = ?');
+      for (const pr of pubReports) {
+        if (isSealedBoxEnvelope(pr.payload_enc) || isUserVaultEnvelope(pr.payload_enc)) continue;
+        updPub.run(this.cryptoVault.reEncryptEnvelope(pr.payload_enc, nextVault), pr.seq);
+        reEncryptedRows += 1;
+      }
+
+      const mfaRows = this.db.db.prepare('SELECT user_id, totp_secret_enc FROM user_mfa').all();
+      const updMfa = this.db.db.prepare('UPDATE user_mfa SET totp_secret_enc = ? WHERE user_id = ?');
+      for (const m of mfaRows) {
+        updMfa.run(this.cryptoVault.reEncryptEnvelope(m.totp_secret_enc, nextVault), m.user_id);
+        reEncryptedRows += 1;
+      }
+
+      const userVaultRows = this.db.db.prepare('SELECT * FROM user_vaults').all();
+      const updUv = this.db.db.prepare('UPDATE user_vaults SET dek_wrapped = ? WHERE id = ?');
+      for (const uv of userVaultRows) {
+        const dek = this.cryptoVault.unwrapUserVaultDek({
+          vaultId: uv.id,
+          userId: uv.user_id,
+          tenantId: uv.tenant_id,
+          keyVersion: uv.key_version,
+          dekWrapped: uv.dek_wrapped
+        });
+        const nextWrapped = nextVault.wrapUserVaultDek({
+          dek,
+          vaultId: uv.id,
+          userId: uv.user_id,
+          tenantId: uv.tenant_id,
+          keyVersion: uv.key_version
+        });
+        updUv.run(nextWrapped, uv.id);
         reEncryptedRows += 1;
       }
 
@@ -1699,13 +2689,25 @@ export class RecoveryVaultStore {
       address
     };
 
+    const ownerVaultRow = row.vault_id ? this.getUserVaultRowById(row.vault_id) : null;
+    const encryptedPayload = ownerVaultRow
+      ? this.cryptoVault.sealForVaultPublicKey(
+          {
+            vaultId: ownerVaultRow.id,
+            recipientPublicKeyB64: ownerVaultRow.x25519_public_key,
+            recordScope: 'finder_report'
+          },
+          payload
+        )
+      : this.cryptoVault.encryptJson(payload);
+
     this.db.runInTransaction(() => {
       this.db.db
         .prepare(
           `INSERT INTO finder_reports (id, device_id, ts_iso, payload_enc, status)
            VALUES (?, ?, ?, ?, 'new')`
         )
-        .run(reportId, row.id, nowIso, this.cryptoVault.encryptJson(payload));
+        .run(reportId, row.id, nowIso, encryptedPayload);
 
       this.db.db
         .prepare('UPDATE devices SET lost_mode = 1, updated_at = ? WHERE id = ?')
@@ -1716,8 +2718,8 @@ export class RecoveryVaultStore {
         {
           kind: 'finder_handoff',
           severity: 'info',
-          summary: `Good Samaritan reported device (${reportId}): ${payload.finderNote}`,
-          metadata: { reportId }
+          summary: `Good Samaritan reported device (${reportId})${ownerVaultRow ? ' (sealed to owner vault)' : `: ${payload.finderNote}`}`,
+          metadata: { reportId, sealed: Boolean(ownerVaultRow) }
         },
         nowIso
       );
@@ -1726,13 +2728,372 @@ export class RecoveryVaultStore {
 
     return {
       deviceId: row.id,
-      ownerView: this.serializeForOwner(this.getDeviceRowOrThrow(row.id)),
+      ownerView: this.serializeForOwner(this.getDeviceRowOrThrow(row.id), Date.now(), { actorUserId: row.uid }),
       webhookConfig: this.getWebhookConfig(row),
       finderReceipt: {
         reportId,
         receivedAt: nowIso,
-        deviceLabel: row.name
+        deviceLabel: row.name,
+        sealedToOwnerVault: Boolean(ownerVaultRow)
       }
+    };
+  }
+
+  /* ---------- Device Recovery Tags & Zero-PII Public Lost/Found Reporting ---------- */
+  listDeviceRecoveryTags(deviceId, { actorUserId = null, ownerVaultCtx = null } = {}) {
+    const row = this.getDeviceRowOrThrow(deviceId);
+    const rows = this.db.db
+      .prepare('SELECT id, tag_type AS tagType, hint_enc AS hintEnc, created_at AS createdAt FROM device_recovery_tags WHERE device_id = ? ORDER BY created_at DESC')
+      .all(deviceId);
+    const ctx = ownerVaultCtx || (row.vault_id && (!actorUserId || actorUserId === row.uid) ? this.unwrapVaultContextByUserId(row.uid) : null);
+
+    return rows.map((r) => {
+      let hint = null;
+      if (r.hintEnc) {
+        if (isUserVaultEnvelope(r.hintEnc)) {
+          if (actorUserId && actorUserId !== row.uid) {
+            hint = '[Encrypted for device owner vault]';
+          } else if (ctx) {
+            hint = this.cryptoVault.decryptForUserVault(
+              { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: `tag:${r.id}` },
+              r.hintEnc
+            ).hint;
+          }
+        } else {
+          hint = this.cryptoVault.decryptJson(r.hintEnc).hint;
+        }
+      }
+      return {
+        id: r.id,
+        tagType: r.tagType,
+        hint,
+        createdAt: r.createdAt
+      };
+    });
+  }
+
+  addDeviceRecoveryTag(deviceId, { tagType = 'custom_tag', tagValue, hint = '' } = {}) {
+    const row = this.getDeviceRowOrThrow(deviceId);
+    const rawVal = String(tagValue || '').trim();
+    if (rawVal.length < 4 || rawVal.length > 128) {
+      throw new StoreError('Recovery identifier value must be 4-128 characters.', 400, 'INVALID_RECOVERY_TAG');
+    }
+    const allowedTypes = new Set(['serial', 'imei', 'ble_tag', 'custom_tag']);
+    const cleanType = allowedTypes.has(tagType) ? tagType : 'custom_tag';
+    const tagHash = this.cryptoVault.computeBlindTagHash(rawVal);
+
+    const dup = this.db.db.prepare('SELECT id FROM device_recovery_tags WHERE tag_hash = ?').get(tagHash);
+    if (dup) {
+      throw new StoreError('This recovery identifier is already bound to a device.', 409, 'TAG_ALREADY_BOUND');
+    }
+
+    const tagId = generateId('tag_');
+    const cleanHint = sanitizeText(hint, 40) || `***${rawVal.slice(-4)}`;
+    const nowIso = new Date().toISOString();
+    const ctx = row.vault_id ? this.unwrapVaultContextByUserId(row.uid) : null;
+    const hintEnc = ctx
+      ? this.cryptoVault.encryptForUserVault(
+          { dek: ctx.dek, tenantId: ctx.tenantId, userId: ctx.userId, vaultId: ctx.vaultId, recordScope: `tag:${tagId}` },
+          { hint: cleanHint }
+        )
+      : this.cryptoVault.encryptJson({ hint: cleanHint });
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO device_recovery_tags (id, device_id, tenant_id, owner_uid, tag_type, tag_hash, hint_enc, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(tagId, row.id, row.tenant_id || 'tenant-local', row.uid, cleanType, tagHash, hintEnc, nowIso);
+
+      this.appendAuditTx(row.id, 'RECOVERY_TAG_BOUND', `Bound blind ${cleanType} recovery identifier (${cleanHint}).`, nowIso);
+    });
+
+    return this.serializeForOwner(this.getDeviceRowOrThrow(row.id), Date.now(), { actorUserId: row.uid });
+  }
+
+  deleteDeviceRecoveryTag(deviceId, tagId) {
+    const row = this.getDeviceRowOrThrow(deviceId);
+    const res = this.db.db.prepare('DELETE FROM device_recovery_tags WHERE id = ? AND device_id = ?').run(tagId, deviceId);
+    if (!res.changes) {
+      throw new StoreError('Recovery tag not found.', 404, 'TAG_NOT_FOUND');
+    }
+    this.appendAuditTx(deviceId, 'RECOVERY_TAG_REMOVED', `Removed blind recovery identifier (${tagId}).`);
+    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), Date.now(), { actorUserId: row.uid });
+  }
+
+  setPublicLostAlert(deviceId, { enabled, coarseArea = '', category = 'phone', rewardHint = '' } = {}) {
+    const row = this.getDeviceRowOrThrow(deviceId);
+    if (typeof enabled !== 'boolean') {
+      throw new StoreError('enabled boolean is required.', 400, 'INVALID_ALERT_CONFIG');
+    }
+    const cleanArea = sanitizeText(coarseArea, 80);
+    if (enabled && (!cleanArea || cleanArea.length < 3)) {
+      throw new StoreError('A coarse city/neighborhood label (3-80 chars, no street address) is required for public alerts.', 400, 'COARSE_AREA_REQUIRED');
+    }
+    const allowedCats = new Set(['phone', 'tablet', 'laptop', 'wearable', 'other']);
+    const cleanCategory = allowedCats.has(category) ? category : (row.public_category || 'phone');
+    const cleanReward = sanitizeText(rewardHint, 80) || null;
+    const alertId = row.public_alert_id || generateId('pal_');
+    const nowIso = new Date().toISOString();
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `UPDATE devices SET
+            public_alert_enabled = ?,
+            public_alert_id = ?,
+            public_coarse_area = ?,
+            public_category = ?,
+            public_reward_hint = ?,
+            public_alert_published_at = ?,
+            lost_mode = CASE WHEN ? = 1 THEN 1 ELSE lost_mode END,
+            updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          enabled ? 1 : 0,
+          alertId,
+          cleanArea || row.public_coarse_area || null,
+          cleanCategory,
+          cleanReward,
+          enabled ? (row.public_alert_published_at || nowIso) : null,
+          enabled ? 1 : 0,
+          nowIso,
+          deviceId
+        );
+      this.appendAuditTx(
+        deviceId,
+        enabled ? 'PUBLIC_ALERT_PUBLISHED' : 'PUBLIC_ALERT_WITHDRAWN',
+        enabled
+          ? `Published zero-PII public lost alert (${cleanArea}, category=${cleanCategory}).`
+          : 'Withdrew device from public lost device alert board.',
+        nowIso
+      );
+    });
+
+    return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId), Date.now(), { actorUserId: row.uid });
+  }
+
+  listPublicLostAlerts({ area = '', category = '', limit = 30 } = {}) {
+    const clauses = ['public_alert_enabled = 1', 'lost_mode = 1'];
+    const params = [];
+    const cleanArea = sanitizeText(area, 60).toLowerCase();
+    const cleanCat = sanitizeText(category, 20).toLowerCase();
+    if (cleanArea) {
+      clauses.push('LOWER(COALESCE(public_coarse_area, \'\')) LIKE ?');
+      params.push(`%${cleanArea}%`);
+    }
+    if (cleanCat) {
+      clauses.push('LOWER(public_category) = ?');
+      params.push(cleanCat);
+    }
+    const capped = Math.min(Math.max(Number(limit) || 30, 1), 100);
+    params.push(capped);
+
+    const rows = this.db.db
+      .prepare(
+        `SELECT public_alert_id AS alertId, name AS deviceLabel, platform, public_category AS category,
+                public_coarse_area AS coarseArea, owner_return_note AS safeReturnNote,
+                public_reward_hint AS rewardHint, finder_code AS finderCode,
+                public_alert_published_at AS publishedAt
+         FROM devices
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY public_alert_published_at DESC
+         LIMIT ?`
+      )
+      .all(...params);
+
+    return rows.map((r) => ({ ...r }));
+  }
+
+  async submitPublicLostOrFoundReport({
+    reportType = 'found_device',
+    identifierCode = '',
+    finderCode = '',
+    category = 'phone',
+    coarseArea = '',
+    finderNote = '',
+    contactHint = '',
+    lat = null,
+    lng = null,
+    geocodeOptions = {}
+  } = {}) {
+    const cleanType = reportType === 'lost_device' ? 'lost_device' : 'found_device';
+    const cleanNote = sanitizeText(finderNote, 280);
+    const cleanContact = sanitizeText(contactHint, 120);
+    const cleanArea = sanitizeText(coarseArea, 80);
+    const allowedCats = new Set(['phone', 'tablet', 'laptop', 'wearable', 'other']);
+    const cleanCategory = allowedCats.has(category) ? category : 'phone';
+
+    const hasCoords = lat !== undefined && lat !== null && lng !== undefined && lng !== null && lat !== '' && lng !== '';
+    let coords = null;
+    let address = null;
+    if (hasCoords) {
+      const nLat = Number(lat);
+      const nLng = Number(lng);
+      if (!Number.isFinite(nLat) || nLat < -90 || nLat > 90 || !Number.isFinite(nLng) || nLng < -180 || nLng > 180) {
+        throw new StoreError('Coordinates are out of valid WGS84 bounds.', 400, 'INVALID_COORDS');
+      }
+      coords = { lat: Number(nLat.toFixed(6)), lng: Number(nLng.toFixed(6)) };
+      address = await this.geocodeFn(coords.lat, coords.lng, {
+        ...geocodeOptions,
+        cacheStore: this.db,
+        metrics: this.metrics
+      });
+    }
+
+    if (!cleanNote && !coords) {
+      throw new StoreError('Please provide a description/drop-off note or attach a location pin.', 400, 'EMPTY_PUBLIC_REPORT');
+    }
+
+    const cleanFinderCode = sanitizeText(finderCode, 64);
+    const cleanIdent = sanitizeText(identifierCode, 128);
+    let identifierHash = null;
+    let matchedDevice = null;
+
+    if (cleanFinderCode) {
+      matchedDevice = this.db.db.prepare('SELECT * FROM devices WHERE finder_code = ?').get(cleanFinderCode) || null;
+    }
+    if (!matchedDevice && cleanIdent) {
+      // Check if reporter pasted a finderCode into the unified identifier input or a registered blind tag
+      matchedDevice = this.db.db.prepare('SELECT * FROM devices WHERE finder_code = ?').get(cleanIdent) || null;
+      if (!matchedDevice) {
+        identifierHash = this.cryptoVault.computeBlindTagHash(cleanIdent);
+        const tagRow = this.db.db.prepare('SELECT device_id FROM device_recovery_tags WHERE tag_hash = ?').get(identifierHash);
+        if (tagRow) {
+          matchedDevice = this.db.db.prepare('SELECT * FROM devices WHERE id = ?').get(tagRow.device_id) || null;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const reportId = generateId('pub_');
+    const trackingCode = generateToken('trk_').slice(0, 18);
+    const claimSecret = generateToken('clm_');
+    const claimSecretHash = hashToken(claimSecret);
+
+    const payload = {
+      reportType: cleanType,
+      finderNote: cleanNote || 'Public recovery location pin submitted.',
+      contactHint: cleanContact || null,
+      coarseArea: cleanArea || address?.shortLabel || null,
+      lat: coords ? coords.lat : null,
+      lng: coords ? coords.lng : null,
+      address
+    };
+
+    let status = 'received';
+    let payloadEnc;
+    let matchedVaultId = null;
+    let matchedTenantId = null;
+
+    if (matchedDevice && cleanType === 'found_device') {
+      matchedTenantId = matchedDevice.tenant_id || 'tenant-local';
+      matchedVaultId = matchedDevice.vault_id || null;
+      status = 'sealed_for_owner';
+      const ownerVaultRow = matchedVaultId ? this.getUserVaultRowById(matchedVaultId) : null;
+      payloadEnc = ownerVaultRow
+        ? this.cryptoVault.sealForVaultPublicKey(
+            {
+              vaultId: ownerVaultRow.id,
+              recipientPublicKeyB64: ownerVaultRow.x25519_public_key,
+              recordScope: 'public_report'
+            },
+            payload
+          )
+        : this.cryptoVault.encryptJson(payload);
+    } else {
+      payloadEnc = this.cryptoVault.encryptJson(payload);
+    }
+
+    this.db.runInTransaction(() => {
+      this.db.db
+        .prepare(
+          `INSERT INTO public_lost_reports (
+            id, tracking_code, claim_secret_hash, report_type, status,
+            matched_device_id, matched_tenant_id, matched_vault_id,
+            identifier_hash, coarse_area, device_category, payload_enc, ts_iso, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          reportId,
+          trackingCode,
+          claimSecretHash,
+          cleanType,
+          status,
+          matchedDevice && cleanType === 'found_device' ? matchedDevice.id : null,
+          matchedTenantId,
+          matchedVaultId,
+          identifierHash,
+          cleanArea || address?.shortLabel || null,
+          cleanCategory,
+          payloadEnc,
+          nowIso,
+          nowIso
+        );
+
+      if (matchedDevice && cleanType === 'found_device') {
+        this.db.db.prepare('UPDATE devices SET lost_mode = 1, updated_at = ? WHERE id = ?').run(nowIso, matchedDevice.id);
+        this.appendAnomalyTx(
+          matchedDevice.id,
+          {
+            kind: 'public_report_match',
+            severity: 'info',
+            summary: `Public portal found-device report (${reportId}) sealed directly into owner vault.`,
+            metadata: { reportId, trackingCode }
+          },
+          nowIso
+        );
+        this.appendAuditTx(
+          matchedDevice.id,
+          'PUBLIC_FOUND_REPORT_SEALED',
+          `Public found-device report (${reportId}) sealed for owner individual vault.`,
+          nowIso
+        );
+      }
+    });
+
+    return {
+      publicReceipt: {
+        reportId,
+        trackingCode,
+        claimSecret,
+        reportType: cleanType,
+        status: 'accepted',
+        receivedAt: nowIso,
+        privacyNotice:
+          'Your report has been encrypted. If a registered owner matches the provided recovery code or tag, it has been sealed directly into their private vault without revealing any owner identity.'
+      },
+      internalMatch: matchedDevice && cleanType === 'found_device'
+        ? {
+            deviceId: matchedDevice.id,
+            ownerView: this.serializeForOwner(this.getDeviceRowOrThrow(matchedDevice.id), Date.now(), { actorUserId: matchedDevice.uid }),
+            webhookConfig: this.getWebhookConfig(matchedDevice)
+          }
+        : null
+    };
+  }
+
+  getPublicReportStatus(trackingCode, claimSecret) {
+    const cleanTracking = sanitizeText(trackingCode, 64);
+    const row = this.db.db
+      .prepare('SELECT * FROM public_lost_reports WHERE tracking_code = ?')
+      .get(cleanTracking);
+    if (!row) {
+      throw new StoreError('Public report tracking code not found.', 404, 'PUBLIC_REPORT_NOT_FOUND');
+    }
+    if (!verifyToken(claimSecret, row.claim_secret_hash)) {
+      throw new StoreError('Invalid report claim secret.', 403, 'INVALID_CLAIM_SECRET');
+    }
+    return {
+      trackingCode: row.tracking_code,
+      reportType: row.report_type,
+      status: row.status,
+      coarseArea: row.coarse_area || null,
+      deviceCategory: row.device_category,
+      receivedAt: row.ts_iso,
+      updatedAt: row.updated_at
     };
   }
 
@@ -1765,7 +3126,7 @@ export class RecoveryVaultStore {
               pt.accuracyMeters,
               pt.speedMps,
               pt.headingDeg,
-              this.cryptoVault.encryptJson({ lat: pt.lat, lng: pt.lng, address: pt.address })
+              this.encryptLocationForDevice(row, { lat: pt.lat, lng: pt.lng, address: pt.address })
             );
         }
         this.db.db
@@ -2030,6 +3391,7 @@ export class RecoveryVaultStore {
     this.db.runInTransaction(() => {
       this.db.db.prepare('DELETE FROM location_points WHERE device_id = ?').run(deviceId);
       this.db.db.prepare('DELETE FROM finder_reports WHERE device_id = ?').run(deviceId);
+      this.db.db.prepare('DELETE FROM public_lost_reports WHERE matched_device_id = ?').run(deviceId);
       this.db.db.prepare('DELETE FROM anomaly_events WHERE device_id = ?').run(deviceId);
       this.db.db.prepare("UPDATE geofences SET last_state = 'unknown' WHERE device_id = ?").run(deviceId);
       this.db.db
@@ -2046,9 +3408,9 @@ export class RecoveryVaultStore {
     return this.serializeForOwner(this.getDeviceRowOrThrow(deviceId));
   }
 
-  async deleteDevice(deviceId, ownerUid = null) {
-    const row = this.getDeviceRowOrThrow(deviceId, ownerUid);
+  async deleteDevice(deviceId, scopeOrUid = null) {
+    const row = this.getDeviceRowOrThrow(deviceId, scopeOrUid);
     this.db.db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
-    return { deleted: true, deviceId, uid: row.uid };
+    return { deleted: true, deviceId, uid: row.uid, tenantId: row.tenant_id || 'tenant-local' };
   }
 }

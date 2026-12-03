@@ -18,11 +18,28 @@
       </div>
     </div>
     <div class="topbar-right">
+      <div class="theme-switcher" role="group" aria-label="Color theme">
+        <button class="theme-btn active" type="button" data-theme-choice="dark" aria-pressed="true" title="Deep Dark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+          <span class="theme-btn-label">Dark</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="oled" aria-pressed="false" title="Midnight OLED">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span class="theme-btn-label">OLED</span>
+        </button>
+        <button class="theme-btn" type="button" data-theme-choice="light" aria-pressed="false" title="Clean Light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2m10-10h-2M4 12H2m15.36 6.36-1.41-1.41M8.05 8.05 6.64 6.64m10.72 0-1.41 1.41M8.05 15.95l-1.41 1.41"/></svg>
+          <span class="theme-btn-label">Light</span>
+        </button>
+      </div>
+      <a id="topPublicPortalLink" class="btn btn-sm" href="/report">Public Lost &amp; Found</a>
       <span id="sseStatusPill" class="live-pill hidden">
         <span class="live-dot"></span>
         <span id="sseStatusText">Connecting stream...</span>
       </span>
       <div id="accountControlBar" class="account-bar hidden">
+        <select id="tenantSwitcherSelect" class="select hidden" aria-label="Active workspace" style="width: auto; min-width: 140px; padding: 4px 8px; font-size: 0.78rem;"></select>
+        <span id="accountRoleBadge" class="badge badge-emerald hidden">tenant_admin</span>
         <span id="accountIdentityBadge" class="badge badge-demo">Owner</span>
         <button id="openAuthGateBtn" class="btn btn-sm hidden" type="button">Sign In / Sign Up</button>
         <button id="signOutBtn" class="btn btn-sm hidden" type="button">Sign Out</button>
@@ -36,18 +53,21 @@
     <div class="panel auth-card stack-md">
       <div class="stack-sm">
         <div class="row-wrap" style="justify-content: space-between;">
-          <span class="badge badge-emerald">AES-256-GCM PRIVATE VAULT</span>
-          <button id="authCancelLocalBtn" class="btn btn-sm hidden" type="button">Back to Local Mode</button>
+          <span class="badge badge-emerald">AES-256-GCM INDIVIDUAL VAULT + MFA</span>
+          <div class="row-wrap">
+            <a id="authPublicPortalLink" class="btn btn-sm" href="/report">Public Lost &amp; Found Portal</a>
+            <button id="authCancelLocalBtn" class="btn btn-sm hidden" type="button">Back to Local Mode</button>
+          </div>
         </div>
-        <h1 class="panel-title" style="font-size: 1.32rem;">EchoTrace Owner Access</h1>
-        <p class="panel-sub">Sign in or create an account to access your private protected devices, live recovery map, and Good Samaritan inbox.</p>
+        <h1 class="panel-title" style="font-size: 1.32rem;">EchoTrace Private Vault Access</h1>
+        <p class="panel-sub">Multi-tenant recovery vaults encrypted per user and protected by mandatory multi-factor authentication (TOTP).</p>
       </div>
 
       <div id="authFirstRunNotice" class="alert-banner alert-info hidden" style="font-size: 0.82rem;">
-        No accounts registered yet. Create your first owner account below to initialize your private recovery vault.
+        No accounts registered yet. Sign up below to provision your private tenant workspace, individual encrypted vault, and TOTP MFA keys.
       </div>
 
-      <div class="auth-switch" role="tablist" aria-label="Authentication mode">
+      <div id="authSwitchTabs" class="auth-switch" role="tablist" aria-label="Authentication mode">
         <button id="authTabLoginBtn" class="tab-btn active" type="button" role="tab" aria-selected="true">Sign In</button>
         <button id="authTabRegisterBtn" class="tab-btn" type="button" role="tab" aria-selected="false">Sign Up</button>
       </div>
@@ -66,7 +86,7 @@
             <button class="btn btn-sm password-toggle-btn" data-toggle-target="authLoginPassword" type="button">Show</button>
           </div>
         </div>
-        <button id="authLoginSubmitBtn" class="btn btn-primary" type="submit">Sign In to Vault</button>
+        <button id="authLoginSubmitBtn" class="btn btn-primary" type="submit">Continue to MFA Challenge</button>
         <div class="auth-footer-hint">
           New to EchoTrace?
           <button id="switchToRegisterBtn" class="auth-inline-link" type="button">Create an account</button>
@@ -79,9 +99,15 @@
           <input id="authRegIdentifier" class="input" type="text" autocomplete="username" placeholder="e.g. alex or alex@example.com" required maxlength="120" />
           <div class="panel-sub" style="font-size: 0.74rem; margin-top: 4px;">Use 3&ndash;40 characters (a-z, 0-9, . _ -) or a valid email address.</div>
         </div>
-        <div>
-          <label class="field-label" for="authRegDisplayName">Display Name (optional)</label>
-          <input id="authRegDisplayName" class="input" type="text" autocomplete="name" placeholder="e.g. Alex Mercer" maxlength="60" />
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="authRegDisplayName">Display Name (optional)</label>
+            <input id="authRegDisplayName" class="input" type="text" autocomplete="name" placeholder="e.g. Alex Mercer" maxlength="60" />
+          </div>
+          <div>
+            <label class="field-label" for="authRegTenantName">Workspace Name (optional)</label>
+            <input id="authRegTenantName" class="input" type="text" placeholder="e.g. Mercer Family" maxlength="64" />
+          </div>
         </div>
         <div>
           <label class="field-label" for="authRegPassword">Password</label>
@@ -97,12 +123,42 @@
             <button class="btn btn-sm password-toggle-btn" data-toggle-target="authRegConfirm" type="button">Show</button>
           </div>
         </div>
-        <button id="authRegisterSubmitBtn" class="btn btn-emerald" type="submit">Create Private Vault Account</button>
+        <button id="authRegisterSubmitBtn" class="btn btn-emerald" type="submit">Create Vault &amp; Provision MFA</button>
         <div class="auth-footer-hint">
           Already have an account?
           <button id="switchToLoginBtn" class="auth-inline-link" type="button">Sign in instead</button>
         </div>
       </form>
+
+      <div id="authMfaPanel" class="stack-sm hidden">
+        <div class="alert-banner alert-info" style="font-size: 0.82rem;" id="authMfaHeadline">
+          Multi-Factor Authentication required to unlock your individual encrypted vault.
+        </div>
+        <div id="authMfaEnrollBox" class="stack-sm hidden">
+          <div class="row-wrap" style="align-items: center; gap: 14px;">
+            <div id="authMfaQrContainer" class="qr-frame" style="width: 140px; height: 140px; margin: 0;"></div>
+            <div class="stack-sm" style="flex: 1; min-width: 180px;">
+              <div class="field-label" style="margin: 0;">Authenticator Setup Secret (TOTP Base32)</div>
+              <code id="authMfaSecretText" style="font-size: 0.78rem; word-break: break-all; color: var(--accent-sky);"></code>
+              <div class="panel-sub" style="font-size: 0.74rem;">Scan the QR code in Google Authenticator, Authy, or 1Password, then enter the 6-digit code below.</div>
+            </div>
+          </div>
+          <div class="backup-codes-box">
+            <div class="field-label" style="margin-bottom: 4px;">Single-Use Backup Recovery Codes (Save Offline)</div>
+            <div id="authMfaBackupCodesList" class="backup-codes-grid"></div>
+          </div>
+        </div>
+        <form id="authMfaVerifyForm" class="stack-sm">
+          <div>
+            <label class="field-label" for="authMfaCodeInput">6-Digit TOTP Code or Backup Recovery Code</label>
+            <input id="authMfaCodeInput" class="input" type="text" autocomplete="one-time-code" placeholder="e.g. 123456 or ABCD-1234" required maxlength="32" />
+          </div>
+          <div class="row-wrap">
+            <button id="authMfaSubmitBtn" class="btn btn-emerald" type="submit" style="flex: 1;">Verify MFA &amp; Unlock Vault</button>
+            <button id="authMfaBackBtn" class="btn btn-sm" type="button">Cancel</button>
+          </div>
+        </form>
+      </div>
     </div>
   </section>
 
@@ -196,6 +252,7 @@
         <button class="tab-btn" data-tab="pairTab" type="button">Pair Phone &amp; Cloud Sync</button>
         <button class="tab-btn" data-tab="guideTab" type="button">Find My &amp; Offline Triage</button>
         <button class="tab-btn" data-tab="privacyTab" type="button">Privacy &amp; GDPR Vault</button>
+        <button class="tab-btn" data-tab="vaultWorkspaceTab" type="button">Personal Vault &amp; Workspaces</button>
       </nav>
 
       <!-- TAB 1: LIVE MAP & TELEMETRY -->
@@ -262,7 +319,7 @@
           </div>
           <p id="recoverySummaryText" style="margin: 0; font-size: 0.9rem; color: var(--text-primary);"></p>
           <div id="recoveryStatsRow" class="row-wrap" style="margin-top: 10px; font-size: 0.82rem; color: var(--text-secondary);"></div>
-          <div id="dwellHotspotsRow" class="row-wrap" style="margin-top: 8px; font-size: 0.8rem; color: #7dd3fc;"></div>
+          <div id="dwellHotspotsRow" class="row-wrap hotspots-row"></div>
         </div>
 
         <div class="grid-2">
@@ -336,9 +393,9 @@
             <div class="lockscreen-card">
               <div class="badge badge-demo" style="margin-bottom: 6px;">LOST DEVICE RETURN CARD</div>
               <div id="qrDeviceTitle" style="font-weight: 700; font-size: 1.05rem;">Device</div>
-              <p id="qrReturnNotePreview" style="font-size: 0.8rem; color: #cbd5e1; margin: 6px 0;"></p>
+              <p id="qrReturnNotePreview" class="lockscreen-note"></p>
               <div id="finderQrContainer" class="qr-frame"></div>
-              <div style="font-size: 0.75rem; color: #94a3b8; word-break: break-all;">
+              <div class="lockscreen-url">
                 <a id="finderPortalAnchor" href="#" target="_blank" rel="noopener noreferrer">Open Finder Portal</a>
               </div>
             </div>
@@ -370,6 +427,45 @@
                 <button class="btn btn-primary btn-sm" type="submit">Create Share</button>
               </form>
               <div id="emergencySharesList" class="feed-list" style="max-height: 150px;"></div>
+            </div>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="panel-header" style="margin-bottom: 0;">
+                <div>
+                  <h3 class="panel-title">Zero-PII Public Lost Alert &amp; Blind Recovery Tags</h3>
+                  <p class="panel-sub">Publish an anonymized board card (coarse area only) or bind HMAC-SHA256 blind serial/IMEI tags for public reporting.</p>
+                </div>
+                <span id="publicAlertStatusBadge" class="badge badge-demo">PRIVATE</span>
+              </div>
+              <form id="publicAlertForm" class="stack-sm">
+                <div class="grid-2">
+                  <input id="pubAlertAreaInput" class="input" type="text" maxlength="80" placeholder="Coarse city/area (e.g. HITEC City, Hyderabad)" />
+                  <select id="pubAlertCategorySelect" class="select">
+                    <option value="phone">Phone</option>
+                    <option value="tablet">Tablet</option>
+                    <option value="laptop">Laptop</option>
+                    <option value="wearable">Wearable</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div class="row-wrap">
+                  <input id="pubAlertRewardInput" class="input" type="text" maxlength="80" placeholder="Optional reward/return hint" style="flex: 1;" />
+                  <button id="publishPublicAlertBtn" class="btn btn-emerald btn-sm" type="submit">Publish Zero-PII Alert</button>
+                  <button id="withdrawPublicAlertBtn" class="btn btn-sm" type="button">Withdraw</button>
+                </div>
+              </form>
+              <form id="addRecoveryTagForm" class="row-wrap">
+                <select id="recTagTypeSelect" class="select" style="width: 120px;">
+                  <option value="serial">Serial</option>
+                  <option value="imei">IMEI</option>
+                  <option value="ble_tag">BLE Tag</option>
+                  <option value="custom_tag">Custom Tag</option>
+                </select>
+                <input id="recTagValueInput" class="input" type="password" autocomplete="off" placeholder="Identifier (stored as blind HMAC hash)" style="flex: 1; min-width: 140px;" required />
+                <input id="recTagHintInput" class="input" type="text" maxlength="40" placeholder="Hint (e.g. ***8492)" style="width: 120px;" />
+                <button class="btn btn-primary btn-sm" type="submit">Bind Tag</button>
+              </form>
+              <div id="recoveryTagsList" class="feed-list" style="max-height: 110px;"></div>
             </div>
           </div>
         </div>
@@ -531,7 +627,7 @@
                 <p class="panel-sub">What to do immediately when the phone goes dark.</p>
               </div>
             </div>
-            <ol style="margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; font-size: 0.88rem;">
+            <ol class="playbook-list">
               <li><strong>Check the Dead-Reckoning Zone &amp; Last-Gasp SOS</strong> in the Live Map tab to see your phone&rsquo;s last street address, battery %, and movement direction before power loss.</li>
               <li><strong>Trigger Remote Lock / Mark as Lost</strong> in Google Find My Device or Apple iCloud Find so a lock screen message stays queued until reconnect.</li>
               <li><strong>Monitor your Finder Drop-Off Inbox</strong> in case a Good Samaritan scans your Lock-Screen QR card while the phone is locked or offline.</li>
@@ -554,7 +650,7 @@
               <span id="consentStatusBadge" class="badge badge-demo">&mdash;</span>
             </div>
 
-            <div class="stat-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+            <div class="stat-grid stat-grid-2">
               <div class="stat-box">
                 <div class="stat-k">Consent Timestamp</div>
                 <div id="privacyConsentTs" class="stat-v" style="font-size: 0.86rem;">&mdash;</div>
@@ -641,12 +737,130 @@
           </div>
         </div>
       </section>
+
+      <!-- TAB 6: INDIVIDUAL ENCRYPTED VAULT & MULTI-TENANT RBAC WORKSPACES -->
+      <section id="vaultWorkspaceTab" class="tab-panel hidden stack-md">
+        <div class="grid-2">
+          <div class="panel stack-md">
+            <div class="panel-header" style="margin-bottom: 0;">
+              <div>
+                <h2 class="panel-title">Individual Encrypted Personal Data Vault</h2>
+                <p class="panel-sub">Protected by your unique 256-bit DEK &amp; X25519 keypair. Accessible only to you with verified MFA &mdash; never visible to other tenant members.</p>
+              </div>
+              <span id="vaultKeyVersionBadge" class="badge badge-emerald">LOCKED</span>
+            </div>
+
+            <div id="vaultMetaSummary" class="panel-sub" style="font-size: 0.78rem;">Sign in with MFA to unlock personal recovery profile &amp; encrypted items.</div>
+
+            <form id="vaultProfileForm" class="stack-sm">
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="vpFullName">Full Name</label>
+                  <input id="vpFullName" class="input" type="text" maxlength="80" placeholder="Owner full name" />
+                </div>
+                <div>
+                  <label class="field-label" for="vpRecoveryPhone">Recovery Phone</label>
+                  <input id="vpRecoveryPhone" class="input" type="text" maxlength="40" placeholder="+1 555-0199" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="vpRecoveryEmail">Recovery Email</label>
+                  <input id="vpRecoveryEmail" class="input" type="email" maxlength="120" placeholder="backup@example.com" />
+                </div>
+                <div>
+                  <label class="field-label" for="vpHomeDistrict">Home District (Hint)</label>
+                  <input id="vpHomeDistrict" class="input" type="text" maxlength="80" placeholder="City / District" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="vpEmergencyName">Emergency Contact Name</label>
+                  <input id="vpEmergencyName" class="input" type="text" maxlength="80" placeholder="Trusted Contact" />
+                </div>
+                <div>
+                  <label class="field-label" for="vpEmergencyPhone">Emergency Contact Phone</label>
+                  <input id="vpEmergencyPhone" class="input" type="text" maxlength="40" placeholder="+1 555-0144" />
+                </div>
+              </div>
+              <div>
+                <label class="field-label" for="vpSafetyNote">Encrypted Medical / Safety Recovery Note</label>
+                <input id="vpSafetyNote" class="input" type="text" maxlength="240" placeholder="Encrypted private emergency instructions" />
+              </div>
+              <div class="row-wrap">
+                <button class="btn btn-emerald btn-sm" type="submit">Encrypt &amp; Save Personal Profile</button>
+                <button id="rotatePersonalVaultBtn" class="btn btn-amber btn-sm" type="button">Rotate My DEK &amp; X25519 Keys</button>
+                <button id="rotateMfaSecretBtn" class="btn btn-sm" type="button">Rotate TOTP MFA</button>
+              </div>
+            </form>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="section-heading"><span>Encrypted Recovery Documents &amp; Proofs</span></div>
+              <form id="vaultEntryForm" class="stack-sm">
+                <div class="grid-2">
+                  <select id="veCategorySelect" class="select">
+                    <option value="device_proof">Device Serial / Proof</option>
+                    <option value="identity">Identity Document</option>
+                    <option value="emergency_contact">Emergency Contact</option>
+                    <option value="recovery_key">Recovery Key</option>
+                    <option value="note">Private Note</option>
+                  </select>
+                  <input id="veTitleInput" class="input" type="text" maxlength="80" placeholder="Title (e.g. Pixel 9 Purchase Receipt)" required />
+                </div>
+                <div class="row-wrap">
+                  <input id="veSecretInput" class="input" type="text" maxlength="400" placeholder="Encrypted value / proof / serial" required style="flex: 1;" />
+                  <button class="btn btn-primary btn-sm" type="submit">Seal in Vault</button>
+                </div>
+              </form>
+              <div id="vaultEntriesList" class="feed-list" style="max-height: 200px;"></div>
+            </div>
+          </div>
+
+          <div class="panel stack-md">
+            <div class="panel-header" style="margin-bottom: 0;">
+              <div>
+                <h2 class="panel-title">Multi-Tenant Workspaces &amp; RBAC Access Control</h2>
+                <p class="panel-sub">Isolate organizations/families with strict tenant boundaries and least-privilege roles.</p>
+              </div>
+            </div>
+
+            <form id="createTenantForm" class="row-wrap">
+              <input id="newTenantNameInput" class="input" type="text" maxlength="64" placeholder="New workspace/org name (e.g. Security Ops)" required style="flex: 1;" />
+              <button class="btn btn-primary btn-sm" type="submit">Create Workspace</button>
+            </form>
+
+            <div>
+              <div class="section-heading" style="margin-bottom: 8px;">
+                <span>Your Tenant Memberships</span>
+              </div>
+              <div id="tenantsList" class="feed-list" style="max-height: 150px;"></div>
+            </div>
+
+            <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;" class="stack-sm">
+              <div class="section-heading"><span>Active Workspace RBAC Members</span></div>
+              <form id="addTenantMemberForm" class="row-wrap">
+                <input id="memberIdentifierInput" class="input" type="text" maxlength="120" placeholder="Username or email" required style="flex: 1; min-width: 140px;" />
+                <select id="memberRoleSelect" class="select" style="width: 170px;">
+                  <option value="device_owner">device_owner (own only)</option>
+                  <option value="recovery_operator">recovery_operator</option>
+                  <option value="auditor">auditor (read + audit)</option>
+                  <option value="viewer">viewer (read only)</option>
+                  <option value="tenant_admin">tenant_admin (full org)</option>
+                </select>
+                <button class="btn btn-emerald btn-sm" type="submit">Assign Role</button>
+              </form>
+              <div id="tenantMembersList" class="feed-list" style="max-height: 200px;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
   <div id="toastBanner" class="toast hidden"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/js/theme.js"></script>
   <script type="module" src="/js/dashboard.js"></script>
 </body>
 </html>

@@ -244,11 +244,12 @@ function build404Html({ basePath, version }) {
   <meta name="echotrace-build" content="${version}" />
   <title>EchoTrace — Redirecting</title>
   <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #090e14; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-    .card { max-width: 480px; margin: 24px; padding: 24px; border-radius: 14px; background: #111923; border: 1px solid #243347; }
-    h1 { margin: 0 0 8px; font-size: 1.15rem; }
-    p { margin: 0 0 16px; color: #94a3b8; font-size: 0.9rem; line-height: 1.5; }
-    a { display: inline-block; padding: 8px 14px; border-radius: 8px; background: #0ea5e9; color: #082f49; font-weight: 600; text-decoration: none; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d0e12; color: #f3f4f6; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+    .card { max-width: 460px; margin: 24px; padding: 26px; border-radius: 18px; background: #14161c; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55); }
+    h1 { margin: 0 0 8px; font-size: 1.15rem; font-weight: 650; letter-spacing: -0.015em; }
+    p { margin: 0 0 18px; color: #a1a7b3; font-size: 0.9rem; line-height: 1.55; }
+    a { display: inline-block; padding: 9px 16px; border-radius: 10px; background: #3b82f6; color: #ffffff; font-size: 0.86rem; font-weight: 600; text-decoration: none; transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.18s ease, box-shadow 0.18s ease; }
+    a:hover { background: #2563eb; transform: translateY(-1px); box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.45); }
   </style>
 </head>
 <body>
@@ -410,7 +411,7 @@ export async function buildFrontend({
 
   // 3. Compile HTML pages + clean-URL directory indexes for static hosts
   const buildId = `${pkgVersion}-${cssHash}`;
-  const htmlPages = ['index.html', 'beacon.html', 'found.html', 'watch.html'];
+  const htmlPages = ['index.html', 'beacon.html', 'found.html', 'watch.html', 'report.html'];
   const emittedPages = [];
 
   for (const page of htmlPages) {

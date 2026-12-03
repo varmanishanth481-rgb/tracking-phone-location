@@ -3,6 +3,7 @@ import {
   buildApiUrl,
   buildWsUrl,
   getApiBase,
+  getAppBasePath,
   getDefaultQrBaseUrl,
   getRemoteSessionToken,
   isNonJsonStaticResponse,
@@ -24,7 +25,19 @@ let devices = [];
 let selectedDeviceId = null;
 let firestoreOverridePoint = null;
 let firestoreSyncTimer = null;
-let authState = { authenticated: false, mode: null, requireAuth: true, hasRegisteredUsers: false, user: null };
+let authState = {
+  authenticated: false,
+  mode: null,
+  requireAuth: true,
+  requireMfa: true,
+  mfaVerified: false,
+  hasRegisteredUsers: false,
+  user: null,
+  tenants: []
+};
+let pendingMfaChallenge = null;
+let personalVaultState = null;
+let activeTenantMembers = [];
 let staticBackend = null;
 let eventSource = null;
 let ownerWs = null;
@@ -573,6 +586,22 @@ function renderLeafletMap(device) {
   }
 }
 
+function getRadarThemePalette() {
+  const styles = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+  const pick = (prop, fallback) => styles?.getPropertyValue(prop)?.trim() || fallback;
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  return {
+    bg: pick('--bg-radar', '#0b0d12'),
+    grid: pick('--radar-grid', 'rgba(148, 163, 184, 0.08)'),
+    ring: pick('--radar-ring', 'rgba(148, 163, 184, 0.16)'),
+    label: pick('--radar-label', '#f3f4f6'),
+    muted: pick('--radar-muted', '#9ca3af'),
+    caption: pick('--radar-caption', '#6b7280'),
+    trail: pick('--accent-primary', '#3b82f6'),
+    finderLabel: isLight ? '#6d28d9' : '#e9d5ff'
+  };
+}
+
 function renderRadarMap(device) {
   const canvas = el('radarCanvas');
   const rect = canvas.parentElement.getBoundingClientRect();
@@ -584,9 +613,10 @@ function renderRadarMap(device) {
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
 
-  ctx.fillStyle = '#070c12';
+  const palette = getRadarThemePalette();
+  ctx.fillStyle = palette.bg;
   ctx.fillRect(0, 0, width, height);
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+  ctx.strokeStyle = palette.grid;
   ctx.lineWidth = 1;
   for (let x = 0; x < width; x += 40) {
     ctx.beginPath();
@@ -617,7 +647,7 @@ function renderRadarMap(device) {
   for (const f of finderPins) allPts.push([f.lat, f.lng]);
 
   if (allPts.length === 0) {
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = palette.muted;
     ctx.font = '14px Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('No coordinates recorded yet. Pair a phone or run a simulation.', width / 2, height / 2);
@@ -669,7 +699,7 @@ function renderRadarMap(device) {
 
   if (activePoint) {
     const [cx, cy] = project(activePoint.lat, activePoint.lng);
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.strokeStyle = palette.ring;
     for (const r of [45, 95, 145]) {
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -702,7 +732,7 @@ function renderRadarMap(device) {
       if (idx === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
-    ctx.strokeStyle = '#38bdf8';
+    ctx.strokeStyle = palette.trail;
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
@@ -710,7 +740,7 @@ function renderRadarMap(device) {
       const [x, y] = project(trail[i].lat, trail[i].lng);
       ctx.beginPath();
       ctx.arc(x, y, 4, 0, Math.PI * 2);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = palette.trail;
       ctx.fill();
     }
   }
@@ -724,7 +754,7 @@ function renderRadarMap(device) {
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2;
     ctx.stroke();
-    ctx.fillStyle = '#e9d5ff';
+    ctx.fillStyle = palette.finderLabel;
     ctx.font = '11px Inter, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('Finder Drop-Off', fx + 10, fy + 4);
@@ -752,16 +782,16 @@ function renderRadarMap(device) {
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    ctx.fillStyle = '#f1f5f9';
+    ctx.fillStyle = palette.label;
     ctx.font = '600 12px Inter, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(device?.name || 'Tracked Device', ax + 12, ay - 6);
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = palette.muted;
     ctx.font = '11px monospace';
     ctx.fillText(`${activePoint.lat.toFixed(5)}, ${activePoint.lng.toFixed(5)}`, ax + 12, ay + 10);
   }
 
-  ctx.fillStyle = '#64748b';
+  ctx.fillStyle = palette.caption;
   ctx.font = '700 11px monospace';
   ctx.textAlign = 'left';
   ctx.fillText('N ↑  TACTICAL RADAR PROJECTION', 14, 22);
@@ -994,34 +1024,84 @@ function renderQrAndFinderTab(device) {
     empty.className = 'panel-sub';
     empty.textContent = 'No Good Samaritan drop-off reports yet. Test it by opening the Finder Portal link or clicking "Simulate Finder QR Drop-Off Pin".';
     list.appendChild(empty);
-    return;
+  } else {
+    for (const r of reports) {
+      const item = document.createElement('div');
+      item.className = 'feed-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'feed-meta';
+      meta.textContent = `${new Date(r.ts).toLocaleString()} • ${r.id}${r.source === 'public_portal' ? ' • Public Portal' : ''}`;
+
+      const body = document.createElement('div');
+      body.textContent = r.finderNote;
+
+      item.append(meta, body);
+      if (r.contactHint) {
+        const hint = document.createElement('div');
+        hint.className = 'panel-sub';
+        hint.textContent = `Contact hint: ${r.contactHint}`;
+        item.appendChild(hint);
+      }
+      if (r.address?.formattedAddress) {
+        const loc = document.createElement('div');
+        loc.className = 'panel-sub';
+        loc.textContent = `Pickup pin: ${r.address.formattedAddress}`;
+        item.appendChild(loc);
+      }
+      list.appendChild(item);
+    }
   }
 
-  for (const r of reports) {
-    const item = document.createElement('div');
-    item.className = 'feed-item';
+  // Zero-PII Public Lost Alert & Blind Recovery Tags
+  const pubAlert = device.publicAlert || {};
+  const pubBadge = el('publicAlertStatusBadge');
+  if (pubBadge) {
+    pubBadge.className = `badge ${pubAlert.enabled ? 'badge-emerald' : 'badge-demo'}`;
+    pubBadge.textContent = pubAlert.enabled ? 'PUBLIC BOARD ACTIVE' : 'PRIVATE';
+  }
+  if (el('pubAlertAreaInput')) el('pubAlertAreaInput').value = pubAlert.coarseArea || '';
+  if (el('pubAlertCategorySelect')) el('pubAlertCategorySelect').value = pubAlert.category || 'phone';
+  if (el('pubAlertRewardInput')) el('pubAlertRewardInput').value = pubAlert.rewardHint || '';
 
-    const meta = document.createElement('div');
-    meta.className = 'feed-meta';
-    meta.textContent = `${new Date(r.ts).toLocaleString()} • ${r.id}`;
-
-    const body = document.createElement('div');
-    body.textContent = r.finderNote;
-
-    item.append(meta, body);
-    if (r.contactHint) {
-      const hint = document.createElement('div');
-      hint.className = 'panel-sub';
-      hint.textContent = `Contact hint: ${r.contactHint}`;
-      item.appendChild(hint);
+  const tagsList = el('recoveryTagsList');
+  if (tagsList) {
+    tagsList.replaceChildren();
+    const tags = device.recoveryTags || [];
+    if (!tags.length) {
+      const empty = document.createElement('div');
+      empty.className = 'panel-sub';
+      empty.textContent = 'No blind recovery identifiers bound yet.';
+      tagsList.appendChild(empty);
+    } else {
+      for (const t of tags) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.style.display = 'flex';
+        item.style.justifyContent = 'space-between';
+        item.style.alignItems = 'center';
+        const txt = document.createElement('span');
+        txt.textContent = `${t.tagType.toUpperCase()}: ${t.hint || '***'}`;
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-danger btn-sm';
+        delBtn.textContent = 'Remove';
+        delBtn.addEventListener('click', async () => {
+          try {
+            const res = await apiFetch(`/api/owner/devices/${encodeURIComponent(device.id)}/recovery-tags/${encodeURIComponent(t.id)}`, {
+              method: 'DELETE'
+            });
+            upsertDevice(res.device);
+            renderAll();
+            showToast('Recovery tag removed.');
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        item.append(txt, delBtn);
+        tagsList.appendChild(item);
+      }
     }
-    if (r.address?.formattedAddress) {
-      const loc = document.createElement('div');
-      loc.className = 'panel-sub';
-      loc.textContent = `Pickup pin: ${r.address.formattedAddress}`;
-      item.appendChild(loc);
-    }
-    list.appendChild(item);
   }
 
   // Emergency responder scoped shares
@@ -1231,6 +1311,200 @@ function updateFirestoreCurlPreview() {
     `# Equivalent Firestore REST GET (Section 5):\ncurl -H "Authorization: Bearer <FIREBASE_ID_TOKEN>" \\\n  "${url}"`;
 }
 
+function renderVaultAndWorkspacesTab() {
+  const badge = el('vaultKeyVersionBadge');
+  const metaEl = el('vaultMetaSummary');
+  const entriesList = el('vaultEntriesList');
+  const tenantsList = el('tenantsList');
+  const membersList = el('tenantMembersList');
+  if (!badge || !metaEl) return;
+
+  if (personalVaultState) {
+    badge.className = 'badge badge-emerald';
+    badge.textContent = `UNLOCKED • v${personalVaultState.keyVersion}`;
+    metaEl.textContent = `Vault ID: ${personalVaultState.vaultId} • X25519 Sealed-Box Public Key: ${personalVaultState.x25519PublicKey.slice(0, 18)}...`;
+    const p = personalVaultState.profile || {};
+    el('vpFullName').value = p.fullName || '';
+    el('vpRecoveryPhone').value = p.recoveryPhone || '';
+    el('vpRecoveryEmail').value = p.recoveryEmail || '';
+    el('vpHomeDistrict').value = p.homeDistrict || '';
+    el('vpEmergencyName').value = p.emergencyContactName || '';
+    el('vpEmergencyPhone').value = p.emergencyContactPhone || '';
+    el('vpSafetyNote').value = p.medicalSafetyNote || '';
+
+    entriesList.replaceChildren();
+    const entries = personalVaultState.entries || [];
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'panel-sub';
+      empty.textContent = 'No encrypted recovery proofs stored yet.';
+      entriesList.appendChild(empty);
+    } else {
+      for (const entry of entries) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.style.display = 'flex';
+        item.style.justifyContent = 'space-between';
+        item.style.alignItems = 'center';
+        item.style.gap = '8px';
+
+        const info = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `[${entry.category}] ${entry.title}`;
+        const val = document.createElement('div');
+        val.className = 'panel-sub';
+        val.textContent = entry.secretValue;
+        info.append(title, val);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-danger btn-sm';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', async () => {
+          try {
+            const res = await apiFetch(`/api/vault/entries/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+            personalVaultState = res.vault;
+            renderVaultAndWorkspacesTab();
+            showToast('Vault item deleted.');
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        item.append(info, delBtn);
+        entriesList.appendChild(item);
+      }
+    }
+  } else {
+    badge.className = 'badge badge-demo';
+    badge.textContent = authState.mode === 'static' ? 'PREVIEW' : 'MFA REQUIRED';
+    metaEl.textContent = authState.mode === 'loopback' || authState.mode === 'static'
+      ? 'Individual personal data vaults require standard sign-up and MFA verification on a live backend.'
+      : 'Loading individual vault...';
+    entriesList?.replaceChildren();
+  }
+
+  if (tenantsList) {
+    tenantsList.replaceChildren();
+    const tList = authState.tenants || [];
+    if (!tList.length) {
+      const empty = document.createElement('div');
+      empty.className = 'panel-sub';
+      empty.textContent = 'Sign in with a verified account to view multi-tenant workspaces.';
+      tenantsList.appendChild(empty);
+    } else {
+      for (const t of tList) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.style.display = 'flex';
+        item.style.justifyContent = 'space-between';
+        item.style.alignItems = 'center';
+        const info = document.createElement('div');
+        info.textContent = `${t.name} (${t.tier}) • Role: ${t.role} • Devices: ${t.deviceCount}`;
+        item.appendChild(info);
+        if (t.tenantId !== authState.user?.tenantId) {
+          const swBtn = document.createElement('button');
+          swBtn.type = 'button';
+          swBtn.className = 'btn btn-sm btn-primary';
+          swBtn.textContent = 'Switch';
+          swBtn.addEventListener('click', () => switchActiveTenant(t.tenantId));
+          item.appendChild(swBtn);
+        } else {
+          const activeTag = document.createElement('span');
+          activeTag.className = 'badge badge-emerald';
+          activeTag.textContent = 'ACTIVE';
+          item.appendChild(activeTag);
+        }
+        tenantsList.appendChild(item);
+      }
+    }
+  }
+
+  if (membersList) {
+    membersList.replaceChildren();
+    if (!activeTenantMembers.length) {
+      const empty = document.createElement('div');
+      empty.className = 'panel-sub';
+      empty.textContent = 'No workspace members loaded.';
+      membersList.appendChild(empty);
+    } else {
+      for (const m of activeTenantMembers) {
+        const item = document.createElement('div');
+        item.className = 'feed-item';
+        item.style.display = 'flex';
+        item.style.justifyContent = 'space-between';
+        item.style.alignItems = 'center';
+        const info = document.createElement('div');
+        info.textContent = `${m.displayName || m.username} (@${m.username}) — ${m.role}`;
+        item.appendChild(info);
+        if (m.userId !== authState.user?.id && authState.user?.role === 'tenant_admin') {
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'btn btn-danger btn-sm';
+          rmBtn.textContent = 'Remove';
+          rmBtn.addEventListener('click', async () => {
+            try {
+              await apiFetch(`/api/tenants/${encodeURIComponent(authState.user.tenantId)}/members/${encodeURIComponent(m.userId)}`, {
+                method: 'DELETE'
+              });
+              await loadPersonalVaultAndWorkspaces();
+              showToast('Member removed from workspace.');
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+          item.appendChild(rmBtn);
+        }
+        membersList.appendChild(item);
+      }
+    }
+  }
+}
+
+async function loadPersonalVaultAndWorkspaces() {
+  if (!authState.authenticated || !authState.user || authState.mode === 'loopback' || authState.mode === 'static') {
+    renderVaultAndWorkspacesTab();
+    return;
+  }
+  try {
+    const [vaultRes, tenantsRes] = await Promise.all([
+      apiFetch('/api/vault').catch(() => null),
+      apiFetch('/api/tenants').catch(() => null)
+    ]);
+    if (vaultRes?.vault) {
+      personalVaultState = vaultRes.vault;
+    }
+    if (tenantsRes?.tenants) {
+      authState.tenants = tenantsRes.tenants;
+    }
+    if (authState.user?.tenantId) {
+      const memRes = await apiFetch(`/api/tenants/${encodeURIComponent(authState.user.tenantId)}/members`).catch(() => null);
+      activeTenantMembers = memRes?.members || [];
+    }
+  } finally {
+    renderVaultAndWorkspacesTab();
+  }
+}
+
+async function switchActiveTenant(tenantId) {
+  if (!tenantId) return;
+  try {
+    const res = await apiFetch('/api/auth/switch-tenant', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId })
+    });
+    if (res.sessionToken && getApiBase()) {
+      setRemoteSessionToken(res.sessionToken);
+    }
+    authState.user = res.user;
+    authState.tenants = res.tenants || authState.tenants;
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast(`Switched workspace to ${res.user.tenantName} (${res.user.role}).`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 function renderAll() {
   const device = getSelectedDevice();
   if (device && selectedDeviceId !== device.id) {
@@ -1241,6 +1515,7 @@ function renderAll() {
   renderTelemetry(device);
   renderQrAndFinderTab(device);
   renderPrivacyTab(device);
+  renderVaultAndWorkspacesTab();
 }
 
 function buildBeaconPageUrl(device) {
@@ -1262,6 +1537,9 @@ function switchToTab(tabId) {
   }
   if (tabId === 'privacyTab') {
     refreshEngineMetrics();
+  }
+  if (tabId === 'vaultWorkspaceTab') {
+    loadPersonalVaultAndWorkspaces();
   }
 }
 
@@ -1762,6 +2040,9 @@ function closeEventStream() {
 
 function setAuthTab(tab) {
   const isRegister = tab === 'register';
+  el('authSwitchTabs')?.classList.remove('hidden');
+  el('authMfaPanel')?.classList.add('hidden');
+  pendingMfaChallenge = null;
   el('authTabLoginBtn').classList.toggle('active', !isRegister);
   el('authTabRegisterBtn').classList.toggle('active', isRegister);
   el('authTabLoginBtn').setAttribute('aria-selected', isRegister ? 'false' : 'true');
@@ -1769,6 +2050,38 @@ function setAuthTab(tab) {
   el('authLoginForm').classList.toggle('hidden', isRegister);
   el('authRegisterForm').classList.toggle('hidden', !isRegister);
   clearAuthError();
+}
+
+function showMfaChallengePanel({ mfaToken, mfaSetup = null, headline = '' }) {
+  pendingMfaChallenge = { mfaToken, mfaSetup };
+  el('authSwitchTabs')?.classList.add('hidden');
+  el('authLoginForm').classList.add('hidden');
+  el('authRegisterForm').classList.add('hidden');
+  el('authMfaPanel').classList.remove('hidden');
+  clearAuthError();
+
+  if (headline) {
+    el('authMfaHeadline').textContent = headline;
+  }
+
+  const enrollBox = el('authMfaEnrollBox');
+  if (mfaSetup) {
+    enrollBox.classList.remove('hidden');
+    el('authMfaSecretText').textContent = mfaSetup.secretBase32;
+    renderSvgInto(el('authMfaQrContainer'), generateQrSvgString(mfaSetup.otpauthUri));
+    const codesList = el('authMfaBackupCodesList');
+    codesList.replaceChildren();
+    for (const code of mfaSetup.backupCodes || []) {
+      const span = document.createElement('span');
+      span.textContent = code;
+      codesList.appendChild(span);
+    }
+  } else {
+    enrollBox.classList.add('hidden');
+  }
+
+  el('authMfaCodeInput').value = '';
+  setTimeout(() => el('authMfaCodeInput')?.focus(), 0);
 }
 
 function showAuthError(message) {
@@ -1789,6 +2102,9 @@ function clearWorkspaceState() {
   devices = [];
   selectedDeviceId = null;
   firestoreOverridePoint = null;
+  personalVaultState = null;
+  activeTenantMembers = [];
+  pendingMfaChallenge = null;
   el('newDeviceFormPanel').classList.add('hidden');
   el('auditVerifyStatus').textContent = 'Click "Verify Chain" to check SHA-256 continuity.';
 }
@@ -1826,6 +2142,34 @@ function showDashboardShell() {
       ? 'Local Mode'
       : (authState.user?.displayName || authState.user?.username || 'Owner');
   el('accountIdentityBadge').textContent = label;
+
+  const roleBadge = el('accountRoleBadge');
+  if (roleBadge) {
+    const showRole = !isStatic && !isLoopback && authState.user?.role;
+    roleBadge.classList.toggle('hidden', !showRole);
+    if (showRole) {
+      roleBadge.textContent = authState.user.role;
+    }
+  }
+
+  const tenantSelect = el('tenantSwitcherSelect');
+  if (tenantSelect) {
+    const tList = authState.tenants || [];
+    tenantSelect.replaceChildren();
+    if (!isStatic && !isLoopback && tList.length > 0) {
+      for (const t of tList) {
+        const opt = document.createElement('option');
+        opt.value = t.tenantId;
+        opt.textContent = `${t.name} (${t.role})`;
+        opt.selected = t.tenantId === authState.user?.tenantId;
+        tenantSelect.appendChild(opt);
+      }
+      tenantSelect.classList.remove('hidden');
+    } else {
+      tenantSelect.classList.add('hidden');
+    }
+  }
+
   el('openAuthGateBtn').textContent = isStatic ? 'Connect Server' : 'Sign In / Sign Up';
   el('openAuthGateBtn').classList.toggle('hidden', !isLoopback && !isStatic);
   el('signOutBtn').classList.toggle('hidden', isLoopback || isStatic);
@@ -2102,7 +2446,7 @@ el('authLoginForm').addEventListener('submit', async (e) => {
   clearAuthError();
   const submitBtn = el('authLoginSubmitBtn');
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Signing in...';
+  submitBtn.textContent = 'Verifying credentials...';
   try {
     const res = await apiFetch('/api/auth/login', {
       method: 'POST',
@@ -2111,6 +2455,14 @@ el('authLoginForm').addEventListener('submit', async (e) => {
         password: el('authLoginPassword').value
       })
     });
+    if (res.mfaRequired && res.mfaToken) {
+      el('authLoginForm').reset();
+      showMfaChallengePanel({
+        mfaToken: res.mfaToken,
+        headline: `Enter the 6-digit TOTP code from your authenticator app (or backup recovery code) for ${res.user?.username || 'your account'}.`
+      });
+      return;
+    }
     if (res.sessionToken && getApiBase()) {
       setRemoteSessionToken(res.sessionToken);
     }
@@ -2119,7 +2471,8 @@ el('authLoginForm').addEventListener('submit', async (e) => {
       authenticated: true,
       mode: 'cookie-session',
       hasRegisteredUsers: true,
-      user: res.user
+      user: res.user,
+      tenants: res.tenants || []
     };
     el('authLoginForm').reset();
     showDashboardShell();
@@ -2129,7 +2482,7 @@ el('authLoginForm').addEventListener('submit', async (e) => {
     showAuthError(err.message || 'Sign in failed.');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Sign In to Vault';
+    submitBtn.textContent = 'Continue to MFA Challenge';
   }
 });
 
@@ -2145,16 +2498,26 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
 
   const submitBtn = el('authRegisterSubmitBtn');
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Creating account...';
+  submitBtn.textContent = 'Provisioning vault & MFA...';
   try {
     const res = await apiFetch('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify({
         username: el('authRegIdentifier').value.trim(),
         displayName: el('authRegDisplayName').value.trim() || undefined,
+        tenantName: el('authRegTenantName')?.value.trim() || undefined,
         password
       })
     });
+    if (res.mfaRequired && res.mfaToken) {
+      el('authRegisterForm').reset();
+      showMfaChallengePanel({
+        mfaToken: res.mfaToken,
+        mfaSetup: res.mfaSetup,
+        headline: `Account & individual encrypted vault created for ${res.user?.username}. Complete TOTP MFA enrollment below to unlock your vault.`
+      });
+      return;
+    }
     if (res.sessionToken && getApiBase()) {
       setRemoteSessionToken(res.sessionToken);
     }
@@ -2163,7 +2526,8 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
       authenticated: true,
       mode: 'cookie-session',
       hasRegisteredUsers: true,
-      user: res.user
+      user: res.user,
+      tenants: res.tenants || []
     };
     el('authRegisterForm').reset();
     showDashboardShell();
@@ -2173,7 +2537,214 @@ el('authRegisterForm').addEventListener('submit', async (e) => {
     showAuthError(err.message || 'Account creation failed.');
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Create Private Vault Account';
+    submitBtn.textContent = 'Create Vault & Provision MFA';
+  }
+});
+
+el('authMfaVerifyForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!pendingMfaChallenge?.mfaToken) {
+    setAuthTab('login');
+    return;
+  }
+  clearAuthError();
+  const btn = el('authMfaSubmitBtn');
+  btn.disabled = true;
+  btn.textContent = 'Verifying MFA...';
+  try {
+    const res = await apiFetch('/api/auth/mfa/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        mfaToken: pendingMfaChallenge.mfaToken,
+        code: el('authMfaCodeInput').value.trim()
+      })
+    });
+    if (res.sessionToken && getApiBase()) {
+      setRemoteSessionToken(res.sessionToken);
+    }
+    pendingMfaChallenge = null;
+    authState = {
+      ...authState,
+      authenticated: true,
+      mfaVerified: true,
+      mode: 'cookie-session',
+      hasRegisteredUsers: true,
+      user: res.user,
+      tenants: res.tenants || []
+    };
+    showDashboardShell();
+    await loadOwnerWorkspace();
+    showToast(`MFA verified (${res.method}). Personal vault unlocked for ${res.user.displayName || res.user.username}.`);
+  } catch (err) {
+    showAuthError(err.message || 'MFA verification failed.');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Verify MFA & Unlock Vault';
+  }
+});
+
+el('authMfaBackBtn')?.addEventListener('click', () => {
+  setAuthTab('login');
+});
+
+el('tenantSwitcherSelect')?.addEventListener('change', (e) => {
+  switchActiveTenant(e.target.value);
+});
+
+el('publicAlertForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const device = getSelectedDevice();
+  if (!device) return;
+  try {
+    const res = await apiFetch(`/api/owner/devices/${encodeURIComponent(device.id)}/public-alert`, {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: true,
+        coarseArea: el('pubAlertAreaInput').value.trim(),
+        category: el('pubAlertCategorySelect').value,
+        rewardHint: el('pubAlertRewardInput').value.trim()
+      })
+    });
+    upsertDevice(res.device);
+    renderAll();
+    showToast('Zero-PII public lost device alert published.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('withdrawPublicAlertBtn')?.addEventListener('click', async () => {
+  const device = getSelectedDevice();
+  if (!device) return;
+  try {
+    const res = await apiFetch(`/api/owner/devices/${encodeURIComponent(device.id)}/public-alert`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled: false })
+    });
+    upsertDevice(res.device);
+    renderAll();
+    showToast('Public lost alert withdrawn.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('addRecoveryTagForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const device = getSelectedDevice();
+  if (!device) return;
+  try {
+    const res = await apiFetch(`/api/owner/devices/${encodeURIComponent(device.id)}/recovery-tags`, {
+      method: 'POST',
+      body: JSON.stringify({
+        tagType: el('recTagTypeSelect').value,
+        tagValue: el('recTagValueInput').value,
+        hint: el('recTagHintInput').value.trim()
+      })
+    });
+    upsertDevice(res.device);
+    el('addRecoveryTagForm').reset();
+    renderAll();
+    showToast('Blind HMAC-SHA256 recovery tag bound to device.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('vaultProfileForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const res = await apiFetch('/api/vault/profile', {
+      method: 'PUT',
+      body: JSON.stringify({
+        fullName: el('vpFullName').value,
+        recoveryPhone: el('vpRecoveryPhone').value,
+        recoveryEmail: el('vpRecoveryEmail').value,
+        homeDistrict: el('vpHomeDistrict').value,
+        emergencyContactName: el('vpEmergencyName').value,
+        emergencyContactPhone: el('vpEmergencyPhone').value,
+        medicalSafetyNote: el('vpSafetyNote').value
+      })
+    });
+    personalVaultState = res.vault;
+    renderVaultAndWorkspacesTab();
+    showToast('Personal recovery profile encrypted inside your individual vault.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('vaultEntryForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const res = await apiFetch('/api/vault/entries', {
+      method: 'POST',
+      body: JSON.stringify({
+        category: el('veCategorySelect').value,
+        title: el('veTitleInput').value,
+        secretValue: el('veSecretInput').value
+      })
+    });
+    personalVaultState = res.vault;
+    el('vaultEntryForm').reset();
+    renderVaultAndWorkspacesTab();
+    showToast('Secret sealed inside your individual AES-256-GCM vault.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('rotatePersonalVaultBtn')?.addEventListener('click', async () => {
+  try {
+    const res = await apiFetch('/api/vault/rotate', { method: 'POST' });
+    showToast(`Individual Vault rotated to v${res.keyVersion} (${res.reEncryptedItems} records re-encrypted).`);
+    await loadPersonalVaultAndWorkspaces();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('rotateMfaSecretBtn')?.addEventListener('click', async () => {
+  try {
+    const res = await apiFetch('/api/auth/mfa/rotate', { method: 'POST' });
+    showToast(`New TOTP secret provisioned: ${res.mfaSetup.secretBase32} (save your ${res.mfaSetup.backupCodes.length} new backup codes).`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('createTenantForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const res = await apiFetch('/api/tenants', {
+      method: 'POST',
+      body: JSON.stringify({ name: el('newTenantNameInput').value.trim(), tier: 'organization' })
+    });
+    el('createTenantForm').reset();
+    await loadPersonalVaultAndWorkspaces();
+    showToast(`Workspace "${res.tenant.name}" created. Switching is available in the top bar.`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+el('addTenantMemberForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const tenantId = authState.user?.tenantId;
+  if (!tenantId) return;
+  try {
+    const res = await apiFetch(`/api/tenants/${encodeURIComponent(tenantId)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({
+        identifier: el('memberIdentifierInput').value.trim(),
+        role: el('memberRoleSelect').value
+      })
+    });
+    el('addTenantMemberForm').reset();
+    await loadPersonalVaultAndWorkspaces();
+    showToast(`Assigned ${res.member.role} role to ${res.member.username}.`);
+  } catch (err) {
+    showToast(err.message);
   }
 });
 
@@ -2235,12 +2806,22 @@ async function loadOwnerWorkspace() {
 
   renderAll();
   refreshEngineMetrics();
+  loadPersonalVaultAndWorkspaces();
   connectEventStream();
 }
 
 async function activateStaticMode() {
   staticBackend = createStaticBackend();
-  authState = { authenticated: true, mode: 'static', requireAuth: false, hasRegisteredUsers: false, user: null };
+  authState = {
+    authenticated: true,
+    mode: 'static',
+    requireAuth: false,
+    requireMfa: false,
+    mfaVerified: false,
+    hasRegisteredUsers: false,
+    user: null,
+    tenants: []
+  };
   showDashboardShell();
   await loadOwnerWorkspace();
   window.addEventListener('storage', async (evt) => {
@@ -2260,6 +2841,10 @@ async function activateStaticMode() {
 }
 
 async function init() {
+  const basePath = getAppBasePath();
+  if (el('topPublicPortalLink')) el('topPublicPortalLink').href = appendApiQueryIfNeeded(`${window.location.origin}${basePath}/report`);
+  if (el('authPublicPortalLink')) el('authPublicPortalLink').href = appendApiQueryIfNeeded(`${window.location.origin}${basePath}/report`);
+
   renderChecklist();
   updateFirestoreCurlPreview();
 
@@ -2298,6 +2883,12 @@ async function init() {
 }
 
 window.addEventListener('resize', () => {
+  if (!isLeafletMode()) {
+    renderRadarMap(getSelectedDevice());
+  }
+});
+
+window.addEventListener('echotrace:theme-changed', () => {
   if (!isLeafletMode()) {
     renderRadarMap(getSelectedDevice());
   }

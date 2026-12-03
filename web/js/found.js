@@ -1,7 +1,12 @@
-import { readRouteToken, requestJsonOrStatic } from './api-client.js';
+import { getAppBasePath, readRouteToken, requestJsonOrStatic } from './api-client.js';
 import { loadAppSettings } from './app-settings.js';
 import { classifyLocationPrecision, requestHighAccuracyPosition } from './geolocation.js';
 import { initSettingsModal } from './settings-modal.js';
+
+const portalLink = document.querySelector('a[href="/report"]');
+if (portalLink) {
+  portalLink.href = `${getAppBasePath()}/report`;
+}
 
 const finderCode = readRouteToken('code', 'found');
 let attachedCoords = null;

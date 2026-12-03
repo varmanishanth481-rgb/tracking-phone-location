@@ -85,9 +85,11 @@ test('buildFrontend compiles frontend into a standalone static directory for Git
       { file: 'beacon.html', prefix: './' },
       { file: 'found.html', prefix: './' },
       { file: 'watch.html', prefix: './' },
+      { file: 'report.html', prefix: './' },
       { file: path.join('beacon', 'index.html'), prefix: '../' },
       { file: path.join('found', 'index.html'), prefix: '../' },
-      { file: path.join('watch', 'index.html'), prefix: '../' }
+      { file: path.join('watch', 'index.html'), prefix: '../' },
+      { file: path.join('report', 'index.html'), prefix: '../' }
     ];
     for (const { file, prefix } of checks) {
       const html = await fs.readFile(path.join(outDir, file), 'utf8');

@@ -12,6 +12,7 @@ import {
   parseCookies
 } from './auth.mjs';
 import { reverseGeocode } from './geo.mjs';
+import { canListAllTenantDevices, hasPermission } from './rbac.mjs';
 import {
   RateLimiter,
   generateToken,
@@ -176,7 +177,33 @@ function isCrossOriginRequest(req) {
   }
 }
 
-function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store }) {
+function resolveDeviceAction(method, pathname) {
+  if (method === 'DELETE' && (/^\/api\/owner\/devices\/[^/]+$/.test(pathname) || /\/trail$/.test(pathname))) {
+    return 'erase';
+  }
+  if (/\/commands$/.test(pathname)) return 'command';
+  if (/\/shares(?:\/[^/]+)?$/.test(pathname)) return 'shares';
+  if (/\/audit\/verify$/.test(pathname)) return 'audit';
+  if (method === 'GET') return 'read';
+  return 'write';
+}
+
+function buildOwnerSessionClaims(user, { mfaVerified = false } = {}) {
+  return {
+    kind: 'owner_session',
+    mfaVerified: Boolean(mfaVerified),
+    tenantId: user.tenantId || null,
+    role: user.role || 'device_owner',
+    user: {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      tenantId: user.tenantId || null
+    }
+  };
+}
+
+function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa = true, store }) {
   const suppliedKey = req.headers['x-owner-key'];
   if (typeof suppliedKey === 'string' && ownerKey) {
     const a = Buffer.from(suppliedKey, 'utf8');
@@ -184,9 +211,20 @@ function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store 
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
       return {
         authorized: true,
+        isUserAccount: false,
+        mfaVerified: false,
+        mfaRequired: false,
         mode: 'owner-key',
         ownerUid: null,
-        user: { id: 'owner-key', username: 'owner', displayName: 'Master Owner Key', role: 'owner' }
+        tenantId: 'tenant-local',
+        role: 'tenant_admin',
+        user: {
+          id: 'owner-key',
+          username: 'owner',
+          displayName: 'Master Owner Key',
+          role: 'tenant_admin',
+          tenantId: 'tenant-local'
+        }
       };
     }
   }
@@ -201,26 +239,94 @@ function resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store 
     candidateTokens.push({ mode: 'cookie-session', token: cookies[SESSION_COOKIE_NAME] });
   }
 
+  let sawPreMfaToken = false;
   for (const candidate of candidateTokens) {
     const claims = sessionSigner.verify(candidate.token);
+    if (claims?.kind === 'mfa_challenge') {
+      sawPreMfaToken = true;
+      continue;
+    }
     if (claims?.kind === 'owner_session' && claims?.user?.id) {
-      const user = store ? store.getUserById(claims.user.id) : claims.user;
+      if (requireMfa && claims.mfaVerified !== true) {
+        sawPreMfaToken = true;
+        continue;
+      }
+      const requestedTenantId = claims.tenantId || claims.user.tenantId || null;
+      const user = store ? store.getUserById(claims.user.id, requestedTenantId) : claims.user;
       if (user) {
-        return { authorized: true, mode: candidate.mode, ownerUid: user.id, user };
+        if (store && requestedTenantId && user.tenantId !== requestedTenantId) {
+          return {
+            authorized: false,
+            isUserAccount: false,
+            mfaVerified: false,
+            mfaRequired: false,
+            mode: null,
+            ownerUid: null,
+            tenantId: null,
+            role: null,
+            user: null
+          };
+        }
+        return {
+          authorized: true,
+          isUserAccount: true,
+          mfaVerified: Boolean(claims.mfaVerified),
+          mfaRequired: false,
+          mode: candidate.mode,
+          ownerUid: user.id,
+          tenantId: user.tenantId || null,
+          role: user.role || 'device_owner',
+          user
+        };
       }
     }
+  }
+
+  if (sawPreMfaToken) {
+    return {
+      authorized: false,
+      isUserAccount: false,
+      mfaVerified: false,
+      mfaRequired: true,
+      mode: null,
+      ownerUid: null,
+      tenantId: null,
+      role: null,
+      user: null
+    };
   }
 
   if (!requireAuth && isSameOriginOrDirect(req) && isLoopbackAddress(req.socket?.remoteAddress)) {
     return {
       authorized: true,
+      isUserAccount: false,
+      mfaVerified: false,
+      mfaRequired: false,
       mode: 'loopback',
       ownerUid: null,
-      user: { id: 'owner-local', username: 'local-owner', displayName: 'Local Owner', role: 'owner' }
+      tenantId: 'tenant-local',
+      role: 'tenant_admin',
+      user: {
+        id: 'owner-local',
+        username: 'local-owner',
+        displayName: 'Local Owner',
+        role: 'tenant_admin',
+        tenantId: 'tenant-local'
+      }
     };
   }
 
-  return { authorized: false, mode: null, ownerUid: null, user: null };
+  return {
+    authorized: false,
+    isUserAccount: false,
+    mfaVerified: false,
+    mfaRequired: false,
+    mode: null,
+    ownerUid: null,
+    tenantId: null,
+    role: null,
+    user: null
+  };
 }
 
 function resolveStreamSession(req, url, opts) {
@@ -232,22 +338,38 @@ function resolveStreamSession(req, url, opts) {
   if (typeof streamToken === 'string' && streamToken) {
     const claims = opts.sessionSigner.verify(streamToken);
     if (claims?.kind === 'owner_stream') {
+      if (opts.requireMfa && claims.ownerUid && claims.mfaVerified !== true) {
+        return { authorized: false, mfaRequired: true, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
+      }
       if (claims.ownerUid) {
-        const user = opts.store ? opts.store.getUserById(claims.ownerUid) : claims.user;
-        if (!user) {
-          return { authorized: false, mode: null, ownerUid: null, user: null };
+        const user = opts.store ? opts.store.getUserById(claims.ownerUid, claims.tenantId || null) : claims.user;
+        if (!user || (claims.tenantId && user.tenantId !== claims.tenantId)) {
+          return { authorized: false, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
         }
-        return { authorized: true, mode: 'stream-token', ownerUid: user.id, user };
+        return {
+          authorized: true,
+          isUserAccount: true,
+          mfaVerified: Boolean(claims.mfaVerified),
+          mode: 'stream-token',
+          ownerUid: user.id,
+          tenantId: user.tenantId,
+          role: user.role,
+          user
+        };
       }
       return {
         authorized: true,
+        isUserAccount: false,
+        mfaVerified: false,
         mode: 'stream-token',
         ownerUid: null,
+        tenantId: claims.tenantId || 'tenant-local',
+        role: 'tenant_admin',
         user: claims.user || null
       };
     }
   }
-  return { authorized: false, mode: null, ownerUid: null, user: null };
+  return { authorized: false, mode: null, ownerUid: null, tenantId: null, role: null, user: null };
 }
 
 function isWatchUnlocked(req, shareToken, sessionSigner, url = null) {
@@ -316,6 +438,7 @@ export function createAppServer({
   ownerKey = generateToken('own_'),
   sessionSecret = '',
   requireAuth = true,
+  requireMfa = true,
   geocodeOptions = {},
   watchdogIntervalMs = 30_000,
   enableWatchdog = true,
@@ -337,20 +460,58 @@ export function createAppServer({
     store.metrics = metrics;
   }
 
+  function redactPayloadForTenantPeer(payload, clientUid) {
+    if (!payload?.device || !clientUid || payload.device.uid === clientUid || !payload.device.vaultId) {
+      return payload;
+    }
+    return {
+      ...payload,
+      device: {
+        ...payload.device,
+        finderReports: (payload.device.finderReports || []).map((r) => ({
+          id: r.id,
+          ts: r.ts,
+          status: r.status,
+          source: r.source,
+          sealedForOwner: true,
+          finderNote: '[Sealed to device owner individual vault]',
+          contactHint: null,
+          lat: null,
+          lng: null,
+          address: null
+        })),
+        recoveryTags: (payload.device.recoveryTags || []).map((t) => ({
+          ...t,
+          hint: '[Encrypted for device owner vault]'
+        }))
+      }
+    };
+  }
+
   function broadcastAll(eventName, payload) {
     const targetUid = payload?.device?.uid || payload?.uid || payload?.ownerUid || null;
-    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const targetTenantId = payload?.device?.tenantId || payload?.tenantId || null;
     for (const client of sseClients) {
-      if (client.ownerUid && targetUid && client.ownerUid !== targetUid) {
+      if (client.tenantId && targetTenantId && client.tenantId !== targetTenantId) {
         continue;
       }
+      if (client.ownerUid && targetUid && client.ownerUid !== targetUid) {
+        if (!client.tenantId || !targetTenantId || !canListAllTenantDevices(client.role)) {
+          continue;
+        }
+      }
+      const scopedPayload = redactPayloadForTenantPeer(payload, client.ownerUid);
+      const frame = `event: ${eventName}\ndata: ${JSON.stringify(scopedPayload)}\n\n`;
       try {
         client.res.write(frame);
       } catch {
         sseClients.delete(client);
       }
     }
-    wsHub.broadcastOwner({ type: eventName, ...payload }, targetUid);
+    wsHub.broadcastOwner(
+      { type: eventName, ...payload },
+      { targetUid, targetTenantId, transformForClient: (c) => ({ type: eventName, ...redactPayloadForTenantPeer(payload, c.meta?.ownerUid) }) }
+    );
     if (payload?.device?.id) {
       wsHub.broadcastWatch(payload.device.id, {
         type: eventName,
@@ -454,8 +615,8 @@ export function createAppServer({
       if (allowAll || corsOrigins.includes(origin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-owner-key, x-beacon-token, x-watch-unlock');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-owner-key, x-beacon-token, x-watch-unlock, x-report-claim-secret');
         res.setHeader('Vary', 'Origin');
       }
     }
@@ -493,22 +654,43 @@ export function createAppServer({
         });
       }
 
-      /* ---------- Multi-User Auth Endpoints ---------- */
+      /* ---------- Multi-User Auth & MFA Endpoints ---------- */
       if (method === 'POST' && pathname === '/api/auth/register') {
         const limit = authLimiter.check(`reg:${clientIp}`);
         if (!limit.allowed) {
           return sendJson(req, res, 429, { error: 'Too many registration attempts.', code: 'RATE_LIMITED' });
         }
         const body = await readJsonBody(req);
-        const user = await store.registerOwnerUser(body);
-        const token = sessionSigner.sign({ kind: 'owner_session', user: { id: user.id, username: user.username, role: user.role } });
-        return sendJson(
-          req,
-          res,
-          201,
-          { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
+        const registered = await store.registerOwnerUser(body);
+        const { mfaSetup, ...user } = registered;
+
+        if (!requireMfa) {
+          const token = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: false }));
+          return sendJson(
+            req,
+            res,
+            201,
+            { user, mfaRequired: false, mfaSetup, sessionToken: token },
+            { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
+          );
+        }
+
+        const mfaToken = sessionSigner.sign(
+          {
+            kind: 'mfa_challenge',
+            purpose: 'enroll',
+            userId: user.id,
+            tenantId: user.tenantId
+          },
+          600
         );
+        return sendJson(req, res, 201, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: true,
+          mfaToken,
+          user,
+          mfaSetup
+        });
       }
 
       if (method === 'POST' && pathname === '/api/auth/login') {
@@ -521,14 +703,141 @@ export function createAppServer({
         if (!user) {
           return sendJson(req, res, 401, { error: 'Invalid username/email or password.', code: 'INVALID_CREDENTIALS' });
         }
-        const token = sessionSigner.sign({ kind: 'owner_session', user: { id: user.id, username: user.username, role: user.role } });
+        if (!requireMfa) {
+          const token = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: false }));
+          return sendJson(
+            req,
+            res,
+            200,
+            { user, mfaRequired: false, sessionToken: token },
+            { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
+          );
+        }
+
+        const mfaToken = sessionSigner.sign(
+          {
+            kind: 'mfa_challenge',
+            purpose: 'login',
+            userId: user.id,
+            tenantId: user.tenantId
+          },
+          300
+        );
+        return sendJson(req, res, 200, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: !user.mfaEnabled,
+          mfaToken,
+          user: {
+            id: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            tenantId: user.tenantId,
+            tenantName: user.tenantName,
+            role: user.role,
+            mfaEnabled: user.mfaEnabled
+          }
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/mfa/verify') {
+        const limit = authLimiter.check(`mfa:${clientIp}`);
+        if (!limit.allowed) {
+          return sendJson(req, res, 429, { error: 'Too many MFA verification attempts.', code: 'RATE_LIMITED' });
+        }
+        const body = await readJsonBody(req);
+        const claims = sessionSigner.verify(body?.mfaToken);
+        if (!claims || claims.kind !== 'mfa_challenge' || !claims.userId) {
+          return sendJson(req, res, 401, { error: 'Invalid or expired MFA challenge token.', code: 'INVALID_MFA_CHALLENGE' });
+        }
+
+        const verification = await store.verifyUserMfa(claims.userId, body?.code);
+        if (!verification.valid) {
+          const message =
+            verification.reason === 'MFA_CODE_REPLAYED'
+              ? 'This TOTP code was already used. Wait for the next 30-second code or use a backup recovery code.'
+              : 'Invalid TOTP authenticator code or backup recovery code.';
+          return sendJson(req, res, 401, { error: message, code: verification.reason || 'INVALID_MFA_CODE' });
+        }
+
+        const user = store.getUserById(claims.userId, claims.tenantId || null);
+        if (!user) {
+          return sendJson(req, res, 401, { error: 'Account no longer exists.', code: 'USER_NOT_FOUND' });
+        }
+        const sessionToken = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: true }));
         return sendJson(
           req,
           res,
           200,
-          { user, sessionToken: token },
-          { 'Set-Cookie': formatSessionCookie(token, 12 * 3600, isSecureRequest(req), { crossSite: isCrossOriginRequest(req) }) }
+          {
+            authenticated: true,
+            mfaVerified: true,
+            method: verification.method,
+            remainingBackupCodes: verification.remainingBackupCodes ?? null,
+            user,
+            tenants: store.listUserTenants(user.id),
+            sessionToken
+          },
+          {
+            'Set-Cookie': formatSessionCookie(sessionToken, 12 * 3600, isSecureRequest(req), {
+              crossSite: isCrossOriginRequest(req)
+            })
+          }
         );
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/switch-tenant') {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+          return sendJson(req, res, 403, {
+            error: auth.mfaRequired ? 'MFA verification required.' : 'Authenticated user account required.',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
+          });
+        }
+        const body = await readJsonBody(req);
+        const targetTenantId = sanitizeText(body?.tenantId, 64);
+        const membership = store.getUserTenantMembership(auth.ownerUid, targetTenantId);
+        if (!membership) {
+          return sendJson(req, res, 403, {
+            error: 'Access denied: you are not a member of that workspace.',
+            code: 'CROSS_TENANT_FORBIDDEN'
+          });
+        }
+        const user = store.getUserById(auth.ownerUid, targetTenantId);
+        const sessionToken = sessionSigner.sign(buildOwnerSessionClaims(user, { mfaVerified: auth.mfaVerified }));
+        return sendJson(
+          req,
+          res,
+          200,
+          { user, tenants: store.listUserTenants(user.id), sessionToken },
+          {
+            'Set-Cookie': formatSessionCookie(sessionToken, 12 * 3600, isSecureRequest(req), {
+              crossSite: isCrossOriginRequest(req)
+            })
+          }
+        );
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/mfa/status') {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+          return sendJson(req, res, 403, {
+            error: 'MFA-verified user session required.',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
+          });
+        }
+        return sendJson(req, res, 200, store.getMfaStatus(auth.ownerUid));
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/mfa/rotate') {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount || !auth.mfaVerified) {
+          return sendJson(req, res, 403, {
+            error: 'Verified MFA session required to rotate authenticator credentials.',
+            code: 'MFA_REQUIRED'
+          });
+        }
+        const rotated = await store.rotateUserMfa(auth.ownerUid);
+        return sendJson(req, res, 200, { mfaSetup: rotated });
       }
 
       if (method === 'POST' && pathname === '/api/auth/logout') {
@@ -536,26 +845,36 @@ export function createAppServer({
       }
 
       if (method === 'GET' && pathname === '/api/auth/me') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         return sendJson(req, res, 200, {
           authenticated: auth.authorized,
           mode: auth.mode,
           requireAuth,
+          requireMfa,
+          mfaVerified: auth.mfaVerified,
+          mfaRequired: Boolean(auth.mfaRequired),
           hasRegisteredUsers: store.hasRegisteredUsers(),
-          user: auth.user
+          user: auth.user,
+          tenants: auth.authorized && auth.ownerUid ? store.listUserTenants(auth.ownerUid) : []
         });
       }
 
       if (method === 'POST' && pathname === '/api/auth/stream-token') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         if (!auth.authorized) {
-          return sendJson(req, res, 403, { error: 'Owner authorization required.', code: 'OWNER_AUTH_REQUIRED' });
+          return sendJson(req, res, 403, {
+            error: auth.mfaRequired ? 'MFA verification required.' : 'Owner authorization required.',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
+          });
         }
         const streamToken = sessionSigner.sign(
           {
             kind: 'owner_stream',
             mode: auth.mode,
             ownerUid: auth.ownerUid,
+            tenantId: auth.tenantId,
+            role: auth.role,
+            mfaVerified: auth.mfaVerified,
             user: auth.user
           },
           120
@@ -564,9 +883,12 @@ export function createAppServer({
       }
 
       if (method === 'GET' && pathname === '/api/events') {
-        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         if (!auth.authorized) {
-          return sendJson(req, res, 403, { error: 'Owner authorization required for live stream.', code: 'FORBIDDEN' });
+          return sendJson(req, res, 403, {
+            error: auth.mfaRequired ? 'MFA verification required for live stream.' : 'Owner authorization required for live stream.',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'FORBIDDEN'
+          });
         }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -574,8 +896,8 @@ export function createAppServer({
           Connection: 'keep-alive',
           'X-Content-Type-Options': 'nosniff'
         });
-        res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), requestId })}\n\n`);
-        const sseClient = { res, ownerUid: auth.ownerUid };
+        res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), requestId, tenantId: auth.tenantId })}\n\n`);
+        const sseClient = { res, ownerUid: auth.ownerUid, tenantId: auth.tenantId, role: auth.role };
         sseClients.add(sseClient);
         req.on('close', () => {
           sseClients.delete(sseClient);
@@ -583,22 +905,107 @@ export function createAppServer({
         return;
       }
 
-      /* ---------- Owner API Endpoints ---------- */
+      /* ---------- Individual Personal Data Vault API (Strictly Owner + Verified MFA Only) ---------- */
+      if (pathname === '/api/vault' || pathname.startsWith('/api/vault/')) {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount || !auth.mfaVerified) {
+          return sendJson(req, res, 403, {
+            error: 'Individual personal vault access requires standard user sign-up and verified multi-factor authentication.',
+            code: 'MFA_REQUIRED'
+          });
+        }
+
+        if (method === 'GET' && pathname === '/api/vault') {
+          return sendJson(req, res, 200, { vault: store.getPersonalVault(auth.ownerUid) });
+        }
+        if (method === 'PUT' && pathname === '/api/vault/profile') {
+          const body = await readJsonBody(req);
+          return sendJson(req, res, 200, { vault: store.updatePersonalVaultProfile(auth.ownerUid, body) });
+        }
+        if (method === 'POST' && pathname === '/api/vault/entries') {
+          const body = await readJsonBody(req);
+          return sendJson(req, res, 201, { vault: store.addPersonalVaultEntry(auth.ownerUid, body) });
+        }
+        const vaultEntryDelMatch = pathname.match(/^\/api\/vault\/entries\/([^/]+)$/);
+        if (vaultEntryDelMatch && method === 'DELETE') {
+          return sendJson(req, res, 200, { vault: store.deletePersonalVaultEntry(auth.ownerUid, vaultEntryDelMatch[1]) });
+        }
+        if (method === 'POST' && pathname === '/api/vault/rotate') {
+          const rotated = store.rotatePersonalUserVault(auth.ownerUid);
+          return sendJson(req, res, 200, rotated);
+        }
+        return sendJson(req, res, 404, { error: 'Vault route not found.', code: 'NOT_FOUND' });
+      }
+
+      /* ---------- Multi-Tenant & RBAC Workspace API ---------- */
+      if (pathname === '/api/tenants' || pathname.startsWith('/api/tenants/')) {
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
+        if (!auth.authorized || !auth.isUserAccount || (requireMfa && !auth.mfaVerified)) {
+          return sendJson(req, res, 403, {
+            error: 'Verified user session required for tenant management.',
+            code: 'MFA_REQUIRED'
+          });
+        }
+
+        if (method === 'GET' && pathname === '/api/tenants') {
+          return sendJson(req, res, 200, {
+            activeTenantId: auth.tenantId,
+            tenants: store.listUserTenants(auth.ownerUid)
+          });
+        }
+        if (method === 'POST' && pathname === '/api/tenants') {
+          const body = await readJsonBody(req);
+          const created = store.createTenant(auth.ownerUid, body);
+          return sendJson(req, res, 201, { tenant: created });
+        }
+        const membersMatch = pathname.match(/^\/api\/tenants\/([^/]+)\/members$/);
+        if (membersMatch) {
+          if (method === 'GET') {
+            return sendJson(req, res, 200, {
+              tenantId: membersMatch[1],
+              members: store.listTenantMembers(membersMatch[1], auth.ownerUid)
+            });
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody(req);
+            const member = store.addOrUpdateTenantMember(membersMatch[1], auth.ownerUid, body);
+            return sendJson(req, res, 201, { member });
+          }
+        }
+        const memberDelMatch = pathname.match(/^\/api\/tenants\/([^/]+)\/members\/([^/]+)$/);
+        if (memberDelMatch && method === 'DELETE') {
+          const removed = store.removeTenantMember(memberDelMatch[1], auth.ownerUid, memberDelMatch[2]);
+          return sendJson(req, res, 200, removed);
+        }
+        return sendJson(req, res, 404, { error: 'Tenant route not found.', code: 'NOT_FOUND' });
+      }
+
+      /* ---------- Owner & Tenant-Scoped Device API Endpoints ---------- */
       if (pathname.startsWith('/api/owner/')) {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, {
-            error: 'Owner authorization required (sign in or provide x-owner-key).',
-            code: 'OWNER_AUTH_REQUIRED'
+            error: auth.mfaRequired
+              ? 'Multi-factor authentication (TOTP or backup recovery code) is required.'
+              : 'Owner authorization required (sign in or provide x-owner-key).',
+            code: auth.mfaRequired ? 'MFA_REQUIRED' : 'OWNER_AUTH_REQUIRED'
           });
         }
 
         const ownerDeviceIdMatch = pathname.match(/^\/api\/owner\/devices\/([^/]+)(?:\/|$)/);
         if (ownerDeviceIdMatch && !(method === 'POST' && pathname === '/api/owner/devices/demo')) {
-          store.getDeviceRowOrThrow(ownerDeviceIdMatch[1], auth.ownerUid);
+          store.getDeviceRowOrThrow(ownerDeviceIdMatch[1], {
+            userId: auth.ownerUid,
+            tenantId: auth.tenantId,
+            role: auth.role,
+            action: resolveDeviceAction(method, pathname)
+          });
         }
 
         if (method === 'GET' && pathname === '/api/owner/metrics') {
+          if (!hasPermission(auth.role, 'metrics:read')) {
+            return sendJson(req, res, 403, { error: 'Insufficient RBAC permissions for metrics.', code: 'RBAC_FORBIDDEN' });
+          }
           return sendJson(req, res, 200, {
             metrics: {
               ...metrics,
@@ -607,7 +1014,10 @@ export function createAppServer({
               responseTimeMs: Date.now() - reqStartMs
             },
             websocket: wsHub.getStats(),
-            database: store.db.getStats({ ownerUid: auth.ownerUid }),
+            database: store.db.getStats({
+              ownerUid: canListAllTenantDevices(auth.role) ? null : auth.ownerUid,
+              tenantId: auth.tenantId
+            }),
             watchdog: watchdog.getStats(),
             rateLimits: {
               finderRejected: finderLimiter.rejectedCount,
@@ -617,7 +1027,13 @@ export function createAppServer({
         }
 
         if (method === 'GET' && pathname === '/api/owner/metrics/prometheus') {
-          const dbStats = store.db.getStats();
+          if (!hasPermission(auth.role, 'metrics:read')) {
+            return sendJson(req, res, 403, { error: 'Insufficient RBAC permissions for metrics.', code: 'RBAC_FORBIDDEN' });
+          }
+          const dbStats = store.db.getStats({
+            ownerUid: canListAllTenantDevices(auth.role) ? null : auth.ownerUid,
+            tenantId: auth.tenantId
+          });
           const wsStats = wsHub.getStats();
           const wdStats = watchdog.getStats();
           const lines = [
@@ -649,11 +1065,17 @@ export function createAppServer({
         }
 
         if (method === 'POST' && pathname === '/api/owner/vault/rekey') {
+          if (!hasPermission(auth.role, 'vault:rekey')) {
+            return sendJson(req, res, 403, { error: 'tenant_admin role required for master key re-keying.', code: 'RBAC_FORBIDDEN' });
+          }
           const result = await store.rekeyVault();
           return sendJson(req, res, 200, result);
         }
 
         if (method === 'POST' && pathname === '/api/owner/backup') {
+          if (!hasPermission(auth.role, 'vault:rekey') && !hasPermission(auth.role, 'tenant:manage')) {
+            return sendJson(req, res, 403, { error: 'tenant_admin role required for database backup.', code: 'RBAC_FORBIDDEN' });
+          }
           const stamp = new Date().toISOString().replace(/[:.]/g, '-');
           const destPath = path.join(dataDir, 'backups', `echotrace-${stamp}.db`);
           const result = await store.db.backupTo(destPath);
@@ -670,7 +1092,11 @@ export function createAppServer({
         }
 
         if (method === 'GET' && pathname === '/api/owner/devices') {
-          const list = store.listDevices({ ownerUid: auth.ownerUid }).map((d) => ({
+          const list = store.listDevices({
+            ownerUid: auth.ownerUid,
+            tenantId: auth.tenantId,
+            role: auth.role
+          }).map((d) => ({
             ...d,
             wsConnected: wsHub.isBeaconConnected(d.id)
           }));
@@ -678,16 +1104,26 @@ export function createAppServer({
         }
 
         if (method === 'POST' && pathname === '/api/owner/devices') {
+          if (!hasPermission(auth.role, 'devices:write') && !hasPermission(auth.role, 'devices:write_own')) {
+            return sendJson(req, res, 403, { error: 'Insufficient RBAC permissions to register devices.', code: 'RBAC_FORBIDDEN' });
+          }
           const body = await readJsonBody(req);
           const ownerUid = auth.ownerUid || body?.uid || 'owner-local';
-          const created = await store.createDevice({ ...body, uid: ownerUid });
+          const created = await store.createDevice({
+            ...body,
+            uid: ownerUid,
+            tenantId: auth.tenantId
+          });
           broadcastAll('device_created', { device: created });
           return sendJson(req, res, 201, { device: created });
         }
 
         if (method === 'POST' && pathname === '/api/owner/devices/demo') {
+          if (!hasPermission(auth.role, 'devices:write') && !hasPermission(auth.role, 'devices:write_own')) {
+            return sendJson(req, res, 403, { error: 'Insufficient RBAC permissions to create demo devices.', code: 'RBAC_FORBIDDEN' });
+          }
           const ownerUid = auth.ownerUid || 'owner-local';
-          const created = store.createDemoDevice({ uid: ownerUid });
+          const created = store.createDemoDevice({ uid: ownerUid, tenantId: auth.tenantId });
           broadcastAll('device_created', { device: created });
           return sendJson(req, res, 201, { device: created });
         }
@@ -702,7 +1138,12 @@ export function createAppServer({
             return sendJson(req, res, 200, { device: updated });
           }
           if (method === 'DELETE') {
-            const result = await store.deleteDevice(deviceId, auth.ownerUid);
+            const result = await store.deleteDevice(deviceId, {
+              userId: auth.ownerUid,
+              tenantId: auth.tenantId,
+              role: auth.role,
+              action: 'erase'
+            });
             broadcastAll('device_deleted', result);
             return sendJson(req, res, 200, result);
           }
@@ -783,7 +1224,7 @@ export function createAppServer({
             store.markCommandsDelivered(deviceId, [resCmd.command.id]);
             resCmd.command.status = 'delivered';
             resCmd.pushedViaWebSocket = true;
-            resCmd.device = store.serializeForOwner(store.getDeviceRowOrThrow(deviceId));
+            resCmd.device = store.serializeForOwner(store.getDeviceRowOrThrow(deviceId), Date.now(), { actorUserId: auth.ownerUid });
           }
           broadcastAll('device_updated', { device: resCmd.device });
           return sendJson(req, res, 201, resCmd);
@@ -813,7 +1254,9 @@ export function createAppServer({
 
         const webhookRetryMatch = pathname.match(/^\/api\/owner\/webhooks\/([^/]+)\/retry$/);
         if (webhookRetryMatch && method === 'POST') {
-          const outboxRow = store.retryWebhookDelivery(webhookRetryMatch[1], { ownerUid: auth.ownerUid });
+          const outboxRow = store.retryWebhookDelivery(webhookRetryMatch[1], {
+            ownerUid: { userId: auth.ownerUid, tenantId: auth.tenantId, role: auth.role, action: 'write' }
+          });
           const outcome = await watchdog.deliverOutboxRow(outboxRow);
           return sendJson(req, res, outcome.sent ? 200 : 502, outcome);
         }
@@ -855,6 +1298,29 @@ export function createAppServer({
           });
         }
 
+        const recoveryTagsMatch = pathname.match(/^\/api\/owner\/devices\/([^/]+)\/recovery-tags$/);
+        if (recoveryTagsMatch && method === 'POST') {
+          const body = await readJsonBody(req);
+          const updated = store.addDeviceRecoveryTag(recoveryTagsMatch[1], body);
+          broadcastAll('device_updated', { device: updated });
+          return sendJson(req, res, 201, { device: updated });
+        }
+
+        const recoveryTagDelMatch = pathname.match(/^\/api\/owner\/devices\/([^/]+)\/recovery-tags\/([^/]+)$/);
+        if (recoveryTagDelMatch && method === 'DELETE') {
+          const updated = store.deleteDeviceRecoveryTag(recoveryTagDelMatch[1], recoveryTagDelMatch[2]);
+          broadcastAll('device_updated', { device: updated });
+          return sendJson(req, res, 200, { device: updated });
+        }
+
+        const publicAlertMatch = pathname.match(/^\/api\/owner\/devices\/([^/]+)\/public-alert$/);
+        if (publicAlertMatch && method === 'POST') {
+          const body = await readJsonBody(req);
+          const updated = store.setPublicLostAlert(publicAlertMatch[1], body);
+          broadcastAll('device_updated', { device: updated });
+          return sendJson(req, res, 200, { device: updated });
+        }
+
         if (trailQueryMatch && method === 'DELETE') {
           const updated = await store.eraseDeviceLocationData(trailQueryMatch[1]);
           broadcastAll('device_updated', { device: updated });
@@ -863,7 +1329,7 @@ export function createAppServer({
       }
 
       if (method === 'POST' && pathname === '/api/geocode/reverse') {
-        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveOwnerSession(req, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         if (!auth.authorized) {
           return sendJson(req, res, 403, { error: 'Owner authorization required.', code: 'FORBIDDEN' });
         }
@@ -1076,6 +1542,55 @@ export function createAppServer({
         return sendJson(req, res, 201, result.finderReceipt);
       }
 
+      /* ---------- Zero-PII Public Lost Device Reporting API ---------- */
+      if (method === 'GET' && pathname === '/api/public/alerts') {
+        const limit = finderLimiter.check(`pub_alerts:${clientIp}`);
+        if (!limit.allowed) {
+          return sendJson(req, res, 429, { error: 'Rate limit exceeded.', code: 'RATE_LIMITED' });
+        }
+        const area = url.searchParams.get('area') || '';
+        const category = url.searchParams.get('category') || '';
+        const alerts = store.listPublicLostAlerts({ area, category, limit: 30 });
+        return sendJson(req, res, 200, { alerts });
+      }
+
+      if (method === 'POST' && pathname === '/api/public/reports') {
+        const limit = finderLimiter.check(`pub_rep:${clientIp}`);
+        if (!limit.allowed) {
+          return sendJson(req, res, 429, {
+            error: 'Too many public reports. Please wait a moment.',
+            code: 'RATE_LIMITED',
+            retryAfterSec: limit.retryAfterSec
+          });
+        }
+        const body = await readJsonBody(req);
+        const result = await store.submitPublicLostOrFoundReport({
+          ...body,
+          geocodeOptions
+        });
+        metrics.finderReportsReceived += 1;
+        if (result.internalMatch) {
+          broadcastAll('finder_report', { device: result.internalMatch.ownerView });
+          if (result.internalMatch.webhookConfig?.url) {
+            watchdog
+              .enqueueAndDeliver(result.internalMatch.deviceId, result.internalMatch.webhookConfig, 'device.public_report', {
+                deviceId: result.internalMatch.deviceId,
+                deviceName: result.internalMatch.ownerView.name,
+                trackingCode: result.publicReceipt.trackingCode
+              })
+              .catch(() => {});
+          }
+        }
+        return sendJson(req, res, 201, result.publicReceipt);
+      }
+
+      const pubStatusMatch = pathname.match(/^\/api\/public\/reports\/([^/]+)$/);
+      if (pubStatusMatch && method === 'GET') {
+        const claimSecret = req.headers['x-report-claim-secret'] || url.searchParams.get('claimSecret') || '';
+        const status = store.getPublicReportStatus(pubStatusMatch[1], claimSecret);
+        return sendJson(req, res, 200, status);
+      }
+
       /* ---------- Static UI Pages ---------- */
       if (method === 'GET' && pathname === '/') {
         return await serveStaticFile(req, res, webDir, 'index.html');
@@ -1083,13 +1598,16 @@ export function createAppServer({
       if (method === 'GET' && (pathname === '/beacon' || pathname === '/beacon/')) {
         return await serveStaticFile(req, res, webDir, 'beacon.html');
       }
+      if (method === 'GET' && (pathname === '/report' || pathname === '/report/')) {
+        return await serveStaticFile(req, res, webDir, 'report.html');
+      }
       if (method === 'GET' && /^\/found\/[^/]+$/.test(pathname)) {
         return await serveStaticFile(req, res, webDir, 'found.html');
       }
       if (method === 'GET' && /^\/watch\/[^/]+$/.test(pathname)) {
         return await serveStaticFile(req, res, webDir, 'watch.html');
       }
-      const staticAssetMatch = pathname.match(/^(?:\/(?:beacon|found|watch))?\/((?:css|js)\/.+)$/);
+      const staticAssetMatch = pathname.match(/^(?:\/(?:beacon|found|watch|report))?\/((?:css|js)\/.+)$/);
       if (method === 'GET' && staticAssetMatch) {
         return await serveStaticFile(req, res, webDir, staticAssetMatch[1]);
       }
@@ -1107,13 +1625,18 @@ export function createAppServer({
       const pathname = decodeURIComponent(url.pathname);
 
       if (pathname === '/ws/owner') {
-        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, store });
+        const auth = resolveStreamSession(req, url, { ownerKey, sessionSigner, requireAuth, requireMfa, store });
         if (!auth.authorized) {
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;
         }
-        wsHub.acceptUpgrade(req, socket, head, { role: 'owner', ownerUid: auth.ownerUid });
+        wsHub.acceptUpgrade(req, socket, head, {
+          role: 'owner',
+          ownerUid: auth.ownerUid,
+          tenantId: auth.tenantId,
+          tenantRole: auth.role
+        });
         return;
       }
 

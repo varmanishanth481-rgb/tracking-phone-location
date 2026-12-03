@@ -13,12 +13,14 @@ A complete, privacy-enforced personal lost-device recovery platform featuring an
    - 2D Alpha-Beta (Kalman-lite) position & velocity filter in a local ENU tangent plane that rejects extreme GPS teleport spikes (`> 120 m/s`).
    - Dwell-time hotspot clustering (`detectDwellHotspots`) identifying extended stop anchors.
    - Multi-tier dead-reckoning probability cones (`50%` 5-min, `80%` 10-min, `95%` 15-min).
-3. **Multi-User Auth & Emergency Responder Shares ([auth.mjs](server/auth.mjs), [watch.html](web/watch.html), [watch.js](web/js/watch.js))**
-   - Enforced `scrypt` username/email accounts + HMAC-SHA256 signed `HttpOnly` sessions (`/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, default `REQUIRE_AUTH=true`, opt-out `REQUIRE_AUTH=false`) with Sign Up / Sign In gates on both Web Dashboard and Android App and strict per-user device isolation.
+3. **Multi-Tenant Auth, Mandatory TOTP MFA & RBAC ([auth.mjs](server/auth.mjs), [mfa.mjs](server/mfa.mjs), [rbac.mjs](server/rbac.mjs), [ARCHITECTURE.md](docs/ARCHITECTURE.md))**
+   - Enforced `scrypt` username/email sign-up + mandatory **RFC 6238 TOTP Multi-Factor Authentication** (with step anti-replay + 8 single-use backup recovery codes, `/api/auth/register`, `/api/auth/login`, `/api/auth/mfa/verify`, `/api/auth/switch-tenant`, default `REQUIRE_AUTH=true`, `REQUIRE_MFA=true`).
+   - Strict multi-tenant isolation (`tenants`, `tenant_memberships`) with least-privilege RBAC (`tenant_admin`, `recovery_operator`, `device_owner`, `auditor`, `viewer`) across REST, SSE, WebSockets, and Cloud Firestore Security Rules.
    - Expiring, revocable, optionally PIN-protected Emergency Responder live watch links (`/watch/:shareToken`) strictly scoped to a single device.
-4. **Encrypted SQLite WAL Vault & Key Lifecycle ([db.mjs](server/db.mjs), [crypto-vault.mjs](server/crypto-vault.mjs), [store.mjs](server/store.mjs))**
-   - Built on Node.js `node:sqlite` (`WAL` mode, foreign keys, schema migrations v1→v2, online `backup()` snapshots).
-   - AES-256-GCM authenticated encryption-at-rest for coordinates, addresses, beacon previews, finder notes, and webhook credentials—plus live atomic **Master Key Re-Keying** (`POST /api/owner/vault/rekey`) and a **SHA-256 Hash-Chained Audit Log** (`GET /api/owner/devices/:id/audit/verify`).
+4. **Individual Encrypted Personal Vaults & Sealed-Box Public Reporting ([db.mjs](server/db.mjs), [crypto-vault.mjs](server/crypto-vault.mjs), [store.mjs](server/store.mjs), [report.html](web/report.html))**
+   - Built on Node.js `node:sqlite` (`WAL` mode, foreign keys, schema migrations v1→v4, online `backup()` snapshots).
+   - **Per-User Individual Vaults (`user_vaults`)**: Every user gets a dedicated 256-bit DEK (wrapped via HKDF-SHA256 per-user KEK) and an **X25519 asymmetric keypair**. Personal PII, emergency contacts, recovery proofs (`/api/vault/*`), and coordinates use AES-256-GCM bound via `tenantId|userId|vaultId|scope` AAD—strictly inaccessible pre-MFA or to other tenant members.
+   - **Zero-PII Public Lost Device Reporting (`/report`, `/api/public/*`)**: Unauthenticated Good Samaritans can report found devices or browse explicitly published zero-PII alerts using HMAC-SHA256 blind tag lookups (zero enumeration oracle) and ephemeral X25519 sealed-box encryption (`sealed:v2:`) directly into the owner's individual vault.
 5. **Batch Sync, Safe-Zone Geofences & Anomaly Detection ([analyzer.mjs](server/analyzer.mjs))**
    - Offline buffered batch ingestion (`POST /api/beacon/:id/pings/batch`, up to 50 chronological fixes in one transaction).
    - Safe-Zone boundary breach detection (`geofence_exit`), critical battery SOS (`low_battery_sos`), and teleport spoof detection (`teleport_anomaly`).

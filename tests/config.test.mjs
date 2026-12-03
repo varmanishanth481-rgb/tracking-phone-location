@@ -19,7 +19,8 @@ test('loadConfig loads secrets from environment variables and rejects placeholde
     SESSION_SECRET: 'test-session-secret-with-high-entropy',
     OWNER_KEY: 'own_test_static_key_12345',
     CORS_ORIGINS: 'https://example.com, https://app.example.com',
-    REQUIRE_AUTH: 'true'
+    REQUIRE_AUTH: 'true',
+    REQUIRE_MFA: 'true'
   });
 
   assert.equal(cfg.host, '0.0.0.0');
@@ -29,6 +30,7 @@ test('loadConfig loads secrets from environment variables and rejects placeholde
   assert.equal(cfg.ownerKey, 'own_test_static_key_12345');
   assert.deepEqual(cfg.corsOrigins, ['https://example.com', 'https://app.example.com']);
   assert.equal(cfg.requireAuth, true);
+  assert.equal(cfg.requireMfa, true);
 
   assert.equal(isPlaceholderSecret('replace-with-strong-random-passphrase'), true);
   assert.equal(isPlaceholderSecret('changeme'), true);

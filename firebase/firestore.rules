@@ -6,11 +6,13 @@ rules_version = '2';
 //
 // This security rules file assumes the following data structures:
 //
+// 1. Legacy & Mobile Telemetry (Backward-Compatible Paths)
+// ---------------------------------------------------------------
 // Collection: users (namespace container only)
 // Document ID: {userId}
 // Notes:
 //   - Client code never reads or writes /users/{userId} directly.
-//   - Subcollections below must NOT depend on exists(/users/{userId})
+//   - Telemetry subcollections below must NOT depend on exists(/users/{userId})
 //     because Android writes directly into subcollections.
 //
 // Collection: users/{userId}/consent
@@ -44,6 +46,116 @@ rules_version = '2';
 //   - Append-only history: create, read (get/list), and delete (GDPR/CCPA erasure) allowed;
 //     in-place updates are denied to preserve breadcrumb integrity.
 //
+// 2. MFA-Enforced Individual Personal Vault & Alert Ownership Pointers
+// ---------------------------------------------------------------
+// Collection: users/{userId}/vault
+// Document ID: {entryId} (1..128 chars)
+// Notes:
+//   - Strictly owner-only AND MFA-verified; never accessible to tenant admins or other users.
+// Fields:
+//   - uid: string (required, immutable, == userId == request.auth.uid, 1..128 chars)
+//   - vaultId: string (required, immutable, 1..128 chars) - Owner individual vault identifier
+//   - keyVersion: int (required, >= 1 and <= 1000000, non-decreasing on update) - Vault DEK version
+//   - category: string (required, enum: ['profile', 'identity', 'device_proof', 'emergency_contact', 'recovery_key', 'note'])
+//   - cipherEnvelope: string (required, matches '^(uv1:|sealed:v2:).+', 1..65536 chars) - AES-256-GCM / X25519 sealed payload
+//   - updatedAt: timestamp (required, recent server timestamp)
+//
+// Collection: users/{userId}/published_alerts
+// Document ID: {alertId} (1..128 chars)
+// Notes:
+//   - Private ownership pointer doc linking uid -> alertId without leaking uid into /public_lost_alerts/{alertId}.
+//   - Strictly owner-only AND MFA-verified. Create requires !exists(/public_lost_alerts/{alertId}) to prevent hijacking.
+// Fields:
+//   - uid: string (required, immutable, == userId == request.auth.uid, 1..128 chars)
+//   - alertId: string (required, immutable, == {alertId}, 1..128 chars)
+//   - createdAt: timestamp (required, immutable, recent server timestamp on create)
+//
+// 3. Multi-Tenant Workspaces & RBAC
+// ---------------------------------------------------------------
+// Collection: tenants
+// Document ID: {tenantId} (1..128 chars)
+// Notes:
+//   - All tenant operations require authentication AND MFA verification.
+//   - Note on deletes: Firestore document deletion is shallow; deleting /tenants/{tenantId}
+//     should be paired with recursive/batch cleanup of members, devices, and audit_logs.
+// Fields:
+//   - tenantId: string (required, immutable, == {tenantId}, 1..128 chars)
+//   - name: string (required, 2..100 chars)
+//   - tier: string (required, enum: ['personal', 'organization'])
+//   - isolationMode: string (required, == 'strict')
+//   - ownerUserId: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//   - createdAt: timestamp (required, immutable, recent server timestamp on create)
+//   - updatedAt: timestamp (required, recent server timestamp)
+//
+// Collection: tenants/{tenantId}/members
+// Document ID: {memberUid} (1..128 chars)
+// Fields:
+//   - tenantId: string (required, immutable, == {tenantId}, 1..128 chars)
+//   - userId: string (required, immutable, == {memberUid}, 1..128 chars)
+//   - role: string (required, enum: ['tenant_admin', 'recovery_operator', 'device_owner', 'auditor', 'viewer'])
+//   - status: string (required, enum: ['active', 'suspended'])
+//   - invitedBy: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//   - updatedAt: timestamp (required, recent server timestamp)
+//
+// Collection: tenants/{tenantId}/devices
+// Document ID: {deviceId} (1..128 chars)
+// Fields:
+//   - deviceId: string (required, immutable, == {deviceId}, 1..128 chars)
+//   - tenantId: string (required, immutable, == {tenantId}, 1..128 chars)
+//   - ownerUid: string (required, immutable, 1..128 chars)
+//   - vaultId: string or null (optional/nullable, 1..128 chars if string)
+//   - name: string (required, 1..100 chars)
+//   - platform: string (required, 1..40 chars)
+//   - lostMode: bool (required)
+//   - updatedAt: timestamp (required, recent server timestamp)
+//
+// Collection: tenants/{tenantId}/devices/{deviceId}/audit_logs
+// Document ID: {logId} (1..128 chars)
+// Notes:
+//   - Strictly append-only and tamper-evident (update and delete denied).
+// Fields:
+//   - action: string (required, 1..80 chars)
+//   - detail: string (required, 1..500 chars)
+//   - prevHash: string (required, 64-char hex SHA-256)
+//   - entryHash: string (required, 64-char hex SHA-256)
+//   - createdAt / ts: timestamp (at least one required, recent server timestamp)
+//   - logId / id: string (optional, == {logId}, 1..128 chars)
+//   - tenantId: string (optional, == {tenantId}, 1..128 chars)
+//   - deviceId: string (optional, == {deviceId}, 1..128 chars)
+//   - actorUid: string (optional, == request.auth.uid, 1..128 chars)
+//
+// 4. Zero-PII Public Lost Device Reporting
+// ---------------------------------------------------------------
+// Collection: public_lost_alerts
+// Document ID: {alertId} (1..128 chars)
+// Notes:
+//   - Publicly readable zero-PII board. Strictly forbids uid, ownerUid, tenantId, email, lat, lng.
+//   - Mutations require MFA + ownership pointer /users/{auth.uid}/published_alerts/{alertId}.
+// Fields:
+//   - alertId: string (required, immutable, == {alertId}, 1..128 chars)
+//   - deviceLabel: string (required, 1..100 chars)
+//   - platform: string (required, 1..40 chars)
+//   - category: string (required, enum: ['phone', 'tablet', 'laptop', 'wearable', 'other'])
+//   - coarseArea: string (required, 1..100 chars)
+//   - safeReturnNote: string (required, 1..300 chars)
+//   - rewardHint: string or null (optional/nullable, 0..100 chars if string)
+//   - finderCode: string (required, 1..64 chars)
+//   - publishedAt: timestamp (required, recent on create, unchanged or recent on update)
+//
+// Collection: public_reports
+// Document ID: {reportId} (1..128 chars)
+// Notes:
+//   - Strictly write-only anonymous intake (read, update, delete denied for all clients).
+// Fields:
+//   - reportId: string (required, == {reportId}, 1..128 chars)
+//   - trackingCode: string (required, 1..64 chars)
+//   - reportType: string (required, enum: ['found_device', 'lost_device'])
+//   - deviceCategory: string (required, enum: ['phone', 'tablet', 'laptop', 'wearable', 'other'])
+//   - coarseArea: string or null (optional/nullable, 0..120 chars if string)
+//   - cipherPayload: string (required, non-empty, 1..65536 chars)
+//   - identifierHash: string or null (optional/nullable, 0..128 chars if string)
+//   - createdAt: timestamp (required, recent server timestamp)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -56,6 +168,20 @@ service cloud.firestore {
     // Check if the request carries a verified Firebase Auth identity
     function isAuthenticated() {
       return request.auth != null;
+    }
+
+    // Check if the caller has completed multi-factor authentication via either
+    // native Firebase Auth 2nd-factor verification or verified server-minted MFA claim.
+    function isMfaVerified() {
+      return isAuthenticated() &&
+             (
+               ('firebase' in request.auth.token &&
+                request.auth.token.firebase is map &&
+                'sign_in_second_factor' in request.auth.token.firebase &&
+                request.auth.token.firebase.sign_in_second_factor != null) ||
+               ('mfaVerified' in request.auth.token &&
+                request.auth.token.mfaVerified == true)
+             );
     }
 
     // Check if the authenticated caller owns the path scoped by {userId}
@@ -108,6 +234,15 @@ service cloud.firestore {
               request.resource.data[field].size() <= maxLen);
     }
 
+    // Validate optional/nullable string field (absent, null, or string within bounded length)
+    function isValidNullableString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
     // Validate timestamp is logically valid, not in the future, and within 5 minutes
     // (FieldValue.serverTimestamp() resolves to request.time on server commit, including offline-queued writes)
     function isRecent(time) {
@@ -119,6 +254,66 @@ service cloud.firestore {
     // Validate numeric type and inclusive [minVal, maxVal] bounds (rejects NaN/Infinity/strings)
     function isNumberInRange(val, minVal, maxVal) {
       return val is number && val >= minVal && val <= maxVal;
+    }
+
+    // ===============================================================
+    // Multi-Tenant RBAC Helpers
+    // ===============================================================
+
+    function tenantDocPath(tenantId) {
+      return /databases/$(database)/documents/tenants/$(tenantId);
+    }
+
+    function memberDocPath(tenantId, memberUid) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/members/$(memberUid);
+    }
+
+    function deviceDocPath(tenantId, deviceId) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/devices/$(deviceId);
+    }
+
+    // Verify the caller is MFA-verified AND holds an active membership in {tenantId}.
+    // Suspended memberships ('status' != 'active') are strictly denied.
+    // Split into a helper so request.auth.uid is only evaluated after isAuthenticated().
+    function hasActiveMemberStatus(tenantId, memberUid) {
+      let memberPath = memberDocPath(tenantId, memberUid);
+      return exists(memberPath) &&
+             'status' in get(memberPath).data &&
+             get(memberPath).data.status == 'active';
+    }
+
+    function isActiveTenantMember(tenantId) {
+      return isAuthenticated() &&
+             isMfaVerified() &&
+             hasActiveMemberStatus(tenantId, request.auth.uid);
+    }
+
+    // Verify caller is an active MFA-verified member whose role is in allowedRoles.
+    function memberHasAllowedRole(tenantId, memberUid, allowedRoles) {
+      let memberPath = memberDocPath(tenantId, memberUid);
+      return 'role' in get(memberPath).data &&
+             get(memberPath).data.role in allowedRoles;
+    }
+
+    function hasTenantRole(tenantId, allowedRoles) {
+      return isActiveTenantMember(tenantId) &&
+             memberHasAllowedRole(tenantId, request.auth.uid, allowedRoles);
+    }
+
+    // Verify caller owns the committed parent device document.
+    function isParentDeviceOwner(tenantId, deviceId) {
+      let devPath = deviceDocPath(tenantId, deviceId);
+      return exists(devPath) &&
+             'ownerUid' in get(devPath).data &&
+             get(devPath).data.ownerUid == request.auth.uid;
+    }
+
+    // Verify caller owns the parent device after the current batch/transaction completes.
+    function isParentDeviceOwnerAfter(tenantId, deviceId) {
+      let devPath = deviceDocPath(tenantId, deviceId);
+      return existsAfter(devPath) &&
+             'ownerUid' in getAfter(devPath).data &&
+             getAfter(devPath).data.ownerUid == request.auth.uid;
     }
 
     // ===============================================================
@@ -167,6 +362,230 @@ service cloud.firestore {
              data.eventType in ['heartbeat', 'last_gasp_sos'] &&
              isRecent(data.ts) &&
              isValidOptionalString('address', 1, 250);
+    }
+
+    function isValidVaultEntry(data, userId) {
+      return hasOnlyAllowedFields([
+               'uid', 'vaultId', 'keyVersion', 'category', 'cipherEnvelope', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'uid', 'vaultId', 'keyVersion', 'category', 'cipherEnvelope', 'updatedAt'
+             ]) &&
+             data.uid is string &&
+             data.uid.size() >= 1 &&
+             data.uid.size() <= 128 &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.vaultId is string &&
+             data.vaultId.size() >= 1 &&
+             data.vaultId.size() <= 128 &&
+             data.keyVersion is int &&
+             data.keyVersion >= 1 &&
+             data.keyVersion <= 1000000 &&
+             data.category is string &&
+             data.category in [
+               'profile', 'identity', 'device_proof',
+               'emergency_contact', 'recovery_key', 'note'
+             ] &&
+             data.cipherEnvelope is string &&
+             data.cipherEnvelope.size() >= 5 &&
+             data.cipherEnvelope.size() <= 65536 &&
+             data.cipherEnvelope.matches('^(uv1:|sealed:v2:).+') &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidPublishedAlert(data, userId, alertId) {
+      return hasOnlyAllowedFields(['uid', 'alertId', 'createdAt']) &&
+             hasRequiredFields(['uid', 'alertId', 'createdAt']) &&
+             data.uid is string &&
+             data.uid.size() >= 1 &&
+             data.uid.size() <= 128 &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.alertId is string &&
+             data.alertId.size() >= 1 &&
+             data.alertId.size() <= 128 &&
+             data.alertId == alertId &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidTenant(data, tenantId) {
+      return hasOnlyAllowedFields([
+               'tenantId', 'name', 'tier', 'isolationMode',
+               'ownerUserId', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'tenantId', 'name', 'tier', 'isolationMode',
+               'ownerUserId', 'createdAt', 'updatedAt'
+             ]) &&
+             data.tenantId is string &&
+             data.tenantId.size() >= 1 &&
+             data.tenantId.size() <= 128 &&
+             data.tenantId == tenantId &&
+             data.name is string &&
+             data.name.size() >= 2 &&
+             data.name.size() <= 100 &&
+             data.tier is string &&
+             data.tier in ['personal', 'organization'] &&
+             data.isolationMode is string &&
+             data.isolationMode == 'strict' &&
+             data.ownerUserId is string &&
+             data.ownerUserId.size() >= 1 &&
+             data.ownerUserId.size() <= 128 &&
+             data.createdAt is timestamp &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidTenantMember(data, tenantId, memberUid) {
+      return hasOnlyAllowedFields([
+               'tenantId', 'userId', 'role', 'status', 'invitedBy', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'tenantId', 'userId', 'role', 'status', 'invitedBy', 'updatedAt'
+             ]) &&
+             data.tenantId is string &&
+             data.tenantId.size() >= 1 &&
+             data.tenantId.size() <= 128 &&
+             data.tenantId == tenantId &&
+             data.userId is string &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.userId == memberUid &&
+             data.role is string &&
+             data.role in [
+               'tenant_admin', 'recovery_operator', 'device_owner', 'auditor', 'viewer'
+             ] &&
+             data.status is string &&
+             data.status in ['active', 'suspended'] &&
+             data.invitedBy is string &&
+             data.invitedBy.size() >= 1 &&
+             data.invitedBy.size() <= 128 &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidTenantDevice(data, tenantId, deviceId) {
+      return hasOnlyAllowedFields([
+               'deviceId', 'tenantId', 'ownerUid', 'vaultId',
+               'name', 'platform', 'lostMode', 'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'deviceId', 'tenantId', 'ownerUid',
+               'name', 'platform', 'lostMode', 'updatedAt'
+             ]) &&
+             data.deviceId is string &&
+             data.deviceId.size() >= 1 &&
+             data.deviceId.size() <= 128 &&
+             data.deviceId == deviceId &&
+             data.tenantId is string &&
+             data.tenantId.size() >= 1 &&
+             data.tenantId.size() <= 128 &&
+             data.tenantId == tenantId &&
+             data.ownerUid is string &&
+             data.ownerUid.size() >= 1 &&
+             data.ownerUid.size() <= 128 &&
+             isValidNullableString(data, 'vaultId', 1, 128) &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 100 &&
+             data.platform is string &&
+             data.platform.size() >= 1 &&
+             data.platform.size() <= 40 &&
+             data.lostMode is bool &&
+             isRecent(data.updatedAt);
+    }
+
+    function isValidAuditLog(data, tenantId, deviceId, logId) {
+      return hasOnlyAllowedFields([
+               'logId', 'id', 'tenantId', 'deviceId', 'actorUid',
+               'action', 'detail', 'prevHash', 'entryHash', 'ts', 'createdAt'
+             ]) &&
+             hasRequiredFields(['action', 'detail', 'prevHash', 'entryHash']) &&
+             (('createdAt' in data && isRecent(data.createdAt)) ||
+              ('ts' in data && isRecent(data.ts))) &&
+             (!('createdAt' in data) || isRecent(data.createdAt)) &&
+             (!('ts' in data) || isRecent(data.ts)) &&
+             (!('logId' in data) ||
+              (data.logId is string && data.logId.size() >= 1 && data.logId.size() <= 128 && data.logId == logId)) &&
+             (!('id' in data) ||
+              (data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == logId)) &&
+             (!('tenantId' in data) ||
+              (data.tenantId is string && data.tenantId.size() >= 1 && data.tenantId.size() <= 128 && data.tenantId == tenantId)) &&
+             (!('deviceId' in data) ||
+              (data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 && data.deviceId == deviceId)) &&
+             (!('actorUid' in data) ||
+              (data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 && data.actorUid == request.auth.uid)) &&
+             data.action is string &&
+             data.action.size() >= 1 &&
+             data.action.size() <= 80 &&
+             data.detail is string &&
+             data.detail.size() >= 1 &&
+             data.detail.size() <= 500 &&
+             data.prevHash is string &&
+             data.prevHash.matches('^[0-9a-fA-F]{64}$') &&
+             data.entryHash is string &&
+             data.entryHash.matches('^[0-9a-fA-F]{64}$');
+    }
+
+    function isValidPublicLostAlert(data, alertId) {
+      return hasOnlyAllowedFields([
+               'alertId', 'deviceLabel', 'platform', 'category',
+               'coarseArea', 'safeReturnNote', 'rewardHint', 'finderCode', 'publishedAt'
+             ]) &&
+             hasRequiredFields([
+               'alertId', 'deviceLabel', 'platform', 'category',
+               'coarseArea', 'safeReturnNote', 'finderCode', 'publishedAt'
+             ]) &&
+             data.alertId is string &&
+             data.alertId.size() >= 1 &&
+             data.alertId.size() <= 128 &&
+             data.alertId == alertId &&
+             data.deviceLabel is string &&
+             data.deviceLabel.size() >= 1 &&
+             data.deviceLabel.size() <= 100 &&
+             data.platform is string &&
+             data.platform.size() >= 1 &&
+             data.platform.size() <= 40 &&
+             data.category is string &&
+             data.category in ['phone', 'tablet', 'laptop', 'wearable', 'other'] &&
+             data.coarseArea is string &&
+             data.coarseArea.size() >= 1 &&
+             data.coarseArea.size() <= 100 &&
+             data.safeReturnNote is string &&
+             data.safeReturnNote.size() >= 1 &&
+             data.safeReturnNote.size() <= 300 &&
+             isValidNullableString(data, 'rewardHint', 0, 100) &&
+             data.finderCode is string &&
+             data.finderCode.size() >= 1 &&
+             data.finderCode.size() <= 64 &&
+             data.publishedAt is timestamp;
+    }
+
+    function isValidPublicReport(data, reportId) {
+      return hasOnlyAllowedFields([
+               'reportId', 'trackingCode', 'reportType', 'deviceCategory',
+               'coarseArea', 'cipherPayload', 'identifierHash', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'reportId', 'trackingCode', 'reportType', 'deviceCategory',
+               'cipherPayload', 'createdAt'
+             ]) &&
+             data.reportId is string &&
+             data.reportId.size() >= 1 &&
+             data.reportId.size() <= 128 &&
+             data.reportId == reportId &&
+             data.trackingCode is string &&
+             data.trackingCode.size() >= 1 &&
+             data.trackingCode.size() <= 64 &&
+             data.reportType is string &&
+             data.reportType in ['found_device', 'lost_device'] &&
+             data.deviceCategory is string &&
+             data.deviceCategory in ['phone', 'tablet', 'laptop', 'wearable', 'other'] &&
+             isValidNullableString(data, 'coarseArea', 0, 120) &&
+             data.cipherPayload is string &&
+             data.cipherPayload.size() >= 1 &&
+             data.cipherPayload.size() <= 65536 &&
+             isValidNullableString(data, 'identifierHash', 0, 128) &&
+             isRecent(data.createdAt);
     }
 
     // ===============================================================
@@ -223,6 +642,169 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isOwner(userId);
       }
+
+      // Individual Encrypted Personal Data Vault:
+      // Strictly owner-only AND MFA-verified. Never accessible to tenant admins or other users.
+      match /vault/{entryId} {
+        allow read: if isOwner(userId) && isMfaVerified();
+        allow create: if isOwner(userId) &&
+                         isMfaVerified() &&
+                         entryId.size() >= 1 &&
+                         entryId.size() <= 128 &&
+                         uidUnchanged() &&
+                         isValidVaultEntry(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+                         isMfaVerified() &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid', 'vaultId']) &&
+                         isValidVaultEntry(request.resource.data, userId) &&
+                         (!('keyVersion' in resource.data) ||
+                          request.resource.data.keyVersion >= resource.data.keyVersion);
+        allow delete: if isOwner(userId) && isMfaVerified();
+      }
+
+      // Private ownership pointer authorizing mutations on zero-PII /public_lost_alerts/{alertId}.
+      // Create rejects already-published alertIds to prevent alert hijacking by other users.
+      match /published_alerts/{alertId} {
+        allow read: if isOwner(userId) && isMfaVerified();
+        allow create: if isOwner(userId) &&
+                         isMfaVerified() &&
+                         alertId.size() >= 1 &&
+                         alertId.size() <= 128 &&
+                         uidUnchanged() &&
+                         !exists(/databases/$(database)/documents/public_lost_alerts/$(alertId)) &&
+                         isValidPublishedAlert(request.resource.data, userId, alertId) &&
+                         isRecent(request.resource.data.createdAt);
+        allow update: if isOwner(userId) &&
+                         isMfaVerified() &&
+                         isDocOwner() &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid', 'alertId', 'createdAt']) &&
+                         isValidPublishedAlert(request.resource.data, userId, alertId);
+        allow delete: if isOwner(userId) && isMfaVerified();
+      }
+    }
+
+    // Multi-Tenant Workspaces & RBAC
+    match /tenants/{tenantId} {
+      allow read: if isActiveTenantMember(tenantId);
+      allow create: if isAuthenticated() &&
+                       isMfaVerified() &&
+                       tenantId.size() >= 1 &&
+                       tenantId.size() <= 128 &&
+                       isValidTenant(request.resource.data, tenantId) &&
+                       request.resource.data.ownerUserId == request.auth.uid &&
+                       isRecent(request.resource.data.createdAt);
+      allow update: if hasTenantRole(tenantId, ['tenant_admin']) &&
+                       areImmutableFieldsUnchanged(['tenantId', 'ownerUserId', 'createdAt']) &&
+                       isValidTenant(request.resource.data, tenantId);
+      allow delete: if hasTenantRole(tenantId, ['tenant_admin']);
+
+      // Workspace membership and RBAC role assignments.
+      // Non-admin self-escalation is prevented because updates/deletes require existing active tenant_admin.
+      match /members/{memberUid} {
+        allow read: if isActiveTenantMember(tenantId);
+        allow create: if isAuthenticated() &&
+                         isMfaVerified() &&
+                         memberUid.size() >= 1 &&
+                         memberUid.size() <= 128 &&
+                         isValidTenantMember(request.resource.data, tenantId, memberUid) &&
+                         request.resource.data.invitedBy == request.auth.uid &&
+                         existsAfter(tenantDocPath(tenantId)) &&
+                         (
+                           (memberUid == request.auth.uid &&
+                            request.resource.data.role == 'tenant_admin' &&
+                            request.resource.data.status == 'active' &&
+                            getAfter(tenantDocPath(tenantId)).data.ownerUserId == request.auth.uid) ||
+                           hasTenantRole(tenantId, ['tenant_admin'])
+                         );
+        allow update: if hasTenantRole(tenantId, ['tenant_admin']) &&
+                         areImmutableFieldsUnchanged(['tenantId', 'userId', 'invitedBy']) &&
+                         isValidTenantMember(request.resource.data, tenantId, memberUid);
+        allow delete: if hasTenantRole(tenantId, ['tenant_admin']);
+      }
+
+      // Tenant-scoped device records guarded by RBAC roles and device ownership.
+      match /devices/{deviceId} {
+        allow read: if hasTenantRole(tenantId, ['tenant_admin', 'recovery_operator', 'auditor', 'viewer']) ||
+                       (hasTenantRole(tenantId, ['device_owner']) &&
+                        resource.data.ownerUid == request.auth.uid);
+        allow create: if deviceId.size() >= 1 &&
+                         deviceId.size() <= 128 &&
+                         isValidTenantDevice(request.resource.data, tenantId, deviceId) &&
+                         (
+                           hasTenantRole(tenantId, ['tenant_admin', 'recovery_operator']) ||
+                           (hasTenantRole(tenantId, ['device_owner']) &&
+                            request.resource.data.ownerUid == request.auth.uid)
+                         );
+        allow update: if isValidTenantDevice(request.resource.data, tenantId, deviceId) &&
+                         areImmutableFieldsUnchanged(['deviceId', 'tenantId', 'ownerUid']) &&
+                         (
+                           hasTenantRole(tenantId, ['tenant_admin', 'recovery_operator']) ||
+                           (hasTenantRole(tenantId, ['device_owner']) &&
+                            resource.data.ownerUid == request.auth.uid &&
+                            request.resource.data.ownerUid == request.auth.uid)
+                         );
+        allow delete: if hasTenantRole(tenantId, ['tenant_admin']) ||
+                         (hasTenantRole(tenantId, ['device_owner']) &&
+                          resource != null &&
+                          resource.data.ownerUid == request.auth.uid);
+
+        // Append-only tamper-evident audit logs for tenant devices.
+        match /audit_logs/{logId} {
+          allow read: if exists(deviceDocPath(tenantId, deviceId)) &&
+                         (
+                           hasTenantRole(tenantId, ['tenant_admin', 'recovery_operator', 'auditor']) ||
+                           (hasTenantRole(tenantId, ['device_owner']) &&
+                            isParentDeviceOwner(tenantId, deviceId))
+                         );
+          allow create: if logId.size() >= 1 &&
+                           logId.size() <= 128 &&
+                           existsAfter(deviceDocPath(tenantId, deviceId)) &&
+                           isValidAuditLog(request.resource.data, tenantId, deviceId, logId) &&
+                           (
+                             hasTenantRole(tenantId, ['tenant_admin', 'recovery_operator']) ||
+                             (hasTenantRole(tenantId, ['device_owner']) &&
+                              isParentDeviceOwnerAfter(tenantId, deviceId))
+                           );
+          allow update, delete: if false;
+        }
+      }
+    }
+
+    // Zero-PII Public Lost Device Board (explicitly opted-in sanitized cards only; no uid/email/GPS).
+    match /public_lost_alerts/{alertId} {
+      allow read: if true;
+      allow create: if isAuthenticated() &&
+                       isMfaVerified() &&
+                       alertId.size() >= 1 &&
+                       alertId.size() <= 128 &&
+                       existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/published_alerts/$(alertId)) &&
+                       isValidPublicLostAlert(request.resource.data, alertId) &&
+                       isRecent(request.resource.data.publishedAt);
+      allow update: if isAuthenticated() &&
+                       isMfaVerified() &&
+                       exists(/databases/$(database)/documents/users/$(request.auth.uid)/published_alerts/$(alertId)) &&
+                       existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/published_alerts/$(alertId)) &&
+                       areImmutableFieldsUnchanged(['alertId']) &&
+                       isValidPublicLostAlert(request.resource.data, alertId) &&
+                       (('publishedAt' in resource.data &&
+                         request.resource.data.publishedAt == resource.data.publishedAt) ||
+                        isRecent(request.resource.data.publishedAt));
+      allow delete: if isAuthenticated() &&
+                       isMfaVerified() &&
+                       exists(/databases/$(database)/documents/users/$(request.auth.uid)/published_alerts/$(alertId));
+    }
+
+    // Opaque Write-Only Public Lost/Found Intake:
+    // Allows unauthenticated Good Samaritans to submit encrypted reports while preventing
+    // any public or client actor from reading, enumerating, mutating, or deleting reports.
+    match /public_reports/{reportId} {
+      allow read, update, delete: if false;
+      allow create: if reportId.size() >= 1 &&
+                       reportId.size() <= 128 &&
+                       isValidPublicReport(request.resource.data, reportId);
     }
 
     // Explicit default deny for all unmatched paths.

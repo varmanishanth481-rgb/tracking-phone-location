@@ -34,7 +34,21 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Build static frontend into dist/
-        run: npm run build -- --out-dir dist --base-path "${{ steps.pages.outputs.base_path }}" --api-base "${{ vars.ECHOTRACE_API_URL || '' }}"
+        env:
+          BASE_PATH: "${{ steps.pages.outputs.base_path }}"
+          ECHOTRACE_VARS_JSON: "${{ toJSON(vars) }}"
+        run: |
+          API_BASE_URL="$(node -e '
+            let url = "";
+            try {
+              const vars = JSON.parse(process.env.ECHOTRACE_VARS_JSON || "{}");
+              if (typeof vars?.ECHOTRACE_API_URL === "string") {
+                url = vars.ECHOTRACE_API_URL.trim();
+              }
+            } catch {}
+            process.stdout.write(url);
+          ')"
+          npm run build -- --out-dir dist --base-path "$BASE_PATH" --api-base "$API_BASE_URL"
 
       - name: Upload build output directory as Pages artifact
         uses: actions/upload-pages-artifact@v3

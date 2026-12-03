@@ -3,7 +3,7 @@ import { createStaticBackend } from './static-preview.js';
 
 const API_BASE_STORAGE_KEY = 'echotrace_api_base';
 const SESSION_TOKEN_STORAGE_KEY = 'echotrace_remote_session_token';
-const KNOWN_LEAF_PAGES = new Set(['index.html', 'beacon.html', 'found.html', 'watch.html', 'beacon', 'found', 'watch']);
+const KNOWN_LEAF_PAGES = new Set(['index.html', 'beacon.html', 'found.html', 'watch.html', 'report.html', 'beacon', 'found', 'watch', 'report']);
 const STATIC_HOST_SUFFIXES = ['.github.io', '.pages.dev', '.netlify.app', '.vercel.app', '.gitlab.io', '.surge.sh'];
 let sharedStaticBackend = null;
 
@@ -123,7 +123,7 @@ export function getAppBasePath() {
   const rawSegments = window.location.pathname.split('/').filter(Boolean);
   if (rawSegments.length === 0) return '';
 
-  const routeIdx = rawSegments.findIndex((seg) => seg === 'found' || seg === 'watch' || seg === 'beacon');
+  const routeIdx = rawSegments.findIndex((seg) => seg === 'found' || seg === 'watch' || seg === 'beacon' || seg === 'report');
   if (routeIdx >= 0) {
     const prefix = rawSegments.slice(0, routeIdx);
     return prefix.length ? `/${prefix.join('/')}` : '';

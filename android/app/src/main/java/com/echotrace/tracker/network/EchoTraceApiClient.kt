@@ -18,6 +18,7 @@ import com.echotrace.tracker.data.FinderCardInfo
 import com.echotrace.tracker.data.FinderReportInfo
 import com.echotrace.tracker.data.GeofenceInfo
 import com.echotrace.tracker.data.LocationFix
+import com.echotrace.tracker.data.MfaSetupInfo
 import com.echotrace.tracker.data.OwnerUser
 import com.echotrace.tracker.data.ProbabilityTier
 import com.echotrace.tracker.data.RecoveryZone
@@ -145,11 +146,37 @@ class EchoTraceApiClient @Inject constructor(
             .build()
         val json = executeJson(req)
         val token = json.optString("sessionToken")
+        val mfaRequired = json.optBoolean("mfaRequired", false)
+        val mfaToken = json.optString("mfaToken").takeIf { it.isNotBlank() && it != "null" }
         val user = parseOwnerUser(json.getJSONObject("user"))
-        if (token.isNotBlank()) {
+        val mfaObj = json.optJSONObject("mfaSetup")
+        val mfaSetup = mfaObj?.let { ms ->
+            val codesArr = ms.optJSONArray("backupCodes") ?: JSONArray()
+            val codes = (0 until codesArr.length()).mapNotNull { i -> codesArr.optString(i).takeIf { it.isNotBlank() } }
+            MfaSetupInfo(
+                secretBase32 = ms.optString("secretBase32"),
+                otpauthUri = ms.optString("otpauthUri"),
+                backupCodes = codes
+            )
+        }
+        if (!mfaRequired && token.isNotBlank()) {
             prefs.saveOwnerSession(token, user)
         }
-        return AuthSessionResponse(user = user, sessionToken = token)
+        return AuthSessionResponse(
+            user = user,
+            sessionToken = token,
+            mfaRequired = mfaRequired,
+            mfaToken = mfaToken,
+            mfaSetup = mfaSetup
+        )
+    }
+
+    suspend fun verifyMfa(mfaToken: String, code: String): AuthSessionResponse {
+        val payload = JSONObject().apply {
+            put("mfaToken", mfaToken)
+            put("code", code.trim())
+        }
+        return submitAuthRequest("/api/auth/mfa/verify", payload)
     }
 
     suspend fun loginOwner(identifier: String, password: String): AuthSessionResponse {
@@ -932,7 +959,11 @@ class EchoTraceApiClient @Inject constructor(
                 username = obj.optString("username"),
                 email = obj.optString("email").takeIf { it.isNotBlank() && it != "null" },
                 displayName = obj.optString("displayName").takeIf { it.isNotBlank() && it != "null" },
-                role = obj.optString("role", "owner"),
+                role = obj.optString("role", "tenant_admin"),
+                tenantId = obj.optString("tenantId").takeIf { it.isNotBlank() && it != "null" },
+                tenantName = obj.optString("tenantName").takeIf { it.isNotBlank() && it != "null" },
+                vaultId = obj.optString("vaultId").takeIf { it.isNotBlank() && it != "null" },
+                mfaEnabled = obj.optBoolean("mfaEnabled", false),
                 createdAt = obj.optString("createdAt").takeIf { it.isNotBlank() && it != "null" }
             )
         }
@@ -943,6 +974,8 @@ class EchoTraceApiClient @Inject constructor(
                 authenticated = json.optBoolean("authenticated", false),
                 mode = json.optString("mode").takeIf { it.isNotBlank() && it != "null" },
                 requireAuth = json.optBoolean("requireAuth", true),
+                requireMfa = json.optBoolean("requireMfa", true),
+                mfaVerified = json.optBoolean("mfaVerified", false),
                 hasRegisteredUsers = json.optBoolean("hasRegisteredUsers", false),
                 user = userObj?.let { parseOwnerUser(it) }
             )
